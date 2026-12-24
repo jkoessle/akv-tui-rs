@@ -26,10 +26,6 @@ jobs:
       - &install-rust
         name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-      - name: Install XCB dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb-shape0-dev libxcb-xfixes0-dev
       - name: Run release-plz
         id: release
         uses: release-plz/action@v0.5
@@ -45,6 +41,8 @@ jobs:
     if: ${{ needs.release-plz-release.outputs.releases_created == 'true' }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/release-binaries.yml
     with:
       tag: ${{ fromJSON(needs.release-plz-release.outputs.releases)[0].tag }}
@@ -62,10 +60,6 @@ jobs:
     steps:
       - *checkout
       - *install-rust
-      - name: Install XCB dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb-shape0-dev libxcb-xfixes0-dev
       - name: Run release-plz
         uses: release-plz/action@v0.5
         with:
