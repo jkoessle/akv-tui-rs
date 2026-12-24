@@ -498,6 +498,54 @@ mod tests {
     }
 
     #[test]
+    fn startup_art_keeps_the_filter_live_and_yields_to_discovery_results() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let service = Service {
+            credential: Arc::new(FixtureCredential),
+            tx,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut render = |app: &mut App| {
+            terminal.draw(|frame| ui::draw_ui(frame, app)).unwrap();
+            terminal.backend().to_string()
+        };
+
+        for (result, expected) in [
+            (
+                Ok(model::Discovery {
+                    vaults: vec![
+                        ("qa-vault".into(), "https://qa.example".into()),
+                        ("production".into(), "https://prod.example".into()),
+                    ],
+                    failed_subscriptions: 0,
+                }),
+                "qa-vault",
+            ),
+            (Err("Discovery failed".into()), "Discovery failed"),
+        ] {
+            let mut app = App::new();
+            let id = app.begin_discovery();
+            assert!(render(&mut app).contains("/____Y88b"));
+            for code in [KeyCode::Char('/'), KeyCode::Char('q'), KeyCode::Char('a')] {
+                assert!(press(&mut app, &service, code));
+            }
+            let loading = render(&mut app);
+            assert!(loading.contains("Filter: qa_"));
+            assert!(loading.contains("Discovering vaults"));
+            apply_service_event(&mut app, &service, AppEvent::Discovery(id, result), |_| {
+                panic!("discovery wrote clipboard");
+            });
+            let discovered = render(&mut app);
+            assert!(!discovered.contains("/____Y88b"));
+            assert!(discovered.contains(expected));
+            assert!(!discovered.contains("production"));
+
+            app.begin_discovery();
+            assert!(!render(&mut app).contains("/____Y88b"));
+        }
+    }
+
+    #[test]
     fn both_lists_keep_the_filter_visible_and_escape_clears_without_quitting() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let service = Service {

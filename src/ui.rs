@@ -12,6 +12,12 @@ use crate::model::{AddInputMode, AppScreen, Modal, Picker};
 
 const MIN_WIDTH: u16 = 58;
 const MIN_HEIGHT: u16 = 14;
+const STARTUP_ART: &str = r"     e      888  /   Y88b      /
+    d8b     888 /     Y88b    /
+   /Y88b    888/\      Y88b  /
+  /  Y88b   888  \      Y888/
+ /____Y88b  888   \      Y8/
+/      Y88b 888    \      Y";
 const HELP: [&str; 10] = [
     "↑/↓ or j/k    Move selection",
     "/            Edit filter",
@@ -58,15 +64,29 @@ pub fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
                 &app.vault_search_query,
                 app.vault_search_mode,
             );
-            let list = List::new(
-                app.displayed_vaults
-                    .iter()
-                    .map(|(name, _)| ListItem::new(name.as_str())),
-            )
-            .block(Block::bordered().title("Vaults"))
-            .highlight_style(highlight)
-            .highlight_symbol("› ");
-            f.render_stateful_widget(list, rows, &mut app.vault_list_state);
+            let block = Block::bordered().title("Vaults");
+            if app.show_startup_art() {
+                let inner = block.inner(rows);
+                f.render_widget(block, rows);
+                let (width, height) = (31, 6);
+                let area = Rect::new(
+                    inner.x + inner.width.saturating_sub(width) / 2,
+                    inner.y + inner.height.saturating_sub(height) / 2,
+                    width.min(inner.width),
+                    height.min(inner.height),
+                );
+                f.render_widget(Paragraph::new(STARTUP_ART).style(highlight), area);
+            } else {
+                let list = List::new(
+                    app.displayed_vaults
+                        .iter()
+                        .map(|(name, _)| ListItem::new(name.as_str())),
+                )
+                .block(block)
+                .highlight_style(highlight)
+                .highlight_symbol("› ");
+                f.render_stateful_widget(list, rows, &mut app.vault_list_state);
+            }
             if app.vault_search_mode {
                 "↑/↓ Select   Enter Apply filter   Esc Clear"
             } else {

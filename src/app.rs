@@ -30,6 +30,7 @@ pub struct App {
     pub vault_search_query: String,
     next_request: u64,
     discovery: Option<u64>,
+    finished_initial_discovery: bool,
     discovery_message: String,
     list: Option<ListLoad>,
     list_incomplete: bool,
@@ -63,6 +64,7 @@ impl App {
             vault_search_query: String::new(),
             next_request: 0,
             discovery: None,
+            finished_initial_discovery: false,
             discovery_message: String::new(),
             list: None,
             list_incomplete: false,
@@ -89,6 +91,10 @@ impl App {
         self.discovery_message = "Discovering vaults...".into();
         self.message = Some(self.discovery_message.clone());
         id
+    }
+
+    pub(crate) fn show_startup_art(&self) -> bool {
+        !self.finished_initial_discovery && self.discovery.is_some()
     }
 
     fn clear_vault(&mut self) {
@@ -258,6 +264,7 @@ impl App {
         match event {
             AppEvent::Discovery(id, result) if self.discovery == Some(id) => {
                 self.discovery = None;
+                self.finished_initial_discovery = true;
                 self.discovery_message = match result {
                     Ok(discovery) => {
                         self.vaults = discovery.vaults;
