@@ -21,6 +21,7 @@ dependencies = [
 name = "akv-tui-rs"
 version = "0.1.1"
 dependencies = [
+ "async-trait",
  "azure_core",
  "azure_identity",
  "azure_security_keyvault_secrets",
@@ -352,6 +353,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 1.1.3",

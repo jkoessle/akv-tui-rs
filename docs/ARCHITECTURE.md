@@ -23,7 +23,7 @@ The application layer manages the core state and business logic:
 
 - **State Management**: Tracks current view, selected vault, secrets list, search state
 - **Event Handling**: Processes user input and keyboard events
-- **Caching**: Implements token and secret caching for performance
+- **Caching**: Keeps complete lists of secret names for the current session
 - **Navigation**: Manages transitions between vault selection and secret management views
 
 ### 2. UI Layer (`src/ui.rs`)
@@ -42,9 +42,9 @@ The Azure integration layer handles all Azure Key Vault API interactions:
 - **Authentication**: Uses Azure CLI credentials via `azure_identity`
 - **Vault Discovery**: Lists accessible Key Vaults in the subscription
 - **Secret Operations**: CRUD operations for secrets
-- **Token Management**: Handles Azure AD token acquisition and caching
+- **Token Management**: Uses the Azure SDK credential provider
 
-### 4. Data Models (`src/models.rs`)
+### 4. Data Models (`src/model.rs`)
 
 Defines the core data structures:
 
@@ -70,9 +70,9 @@ The application uses Tokio for async/await support, allowing non-blocking Azure 
 
 ### Caching Strategy
 
-- **Token Caching**: Azure AD tokens are cached to reduce authentication overhead
-- **Secret Caching**: Secrets are cached per vault to minimize API calls
-- **Cache Invalidation**: Manual refresh option (`r` key) to update cached data
+- **Names only**: The app caches the last complete secret-name list per opened vault. Failed refreshes leave that list visibly stale.
+- **Fresh values**: Each explicit copy reads the requested secret again. `r` refreshes names, not values.
+- **Session search**: The quick picker searches completed name lists without making additional list requests.
 
 ### Error Handling
 
@@ -82,9 +82,9 @@ The application uses Tokio for async/await support, allowing non-blocking Azure 
 
 ### Security Considerations
 
-- Secrets are only held in memory temporarily
-- Clipboard integration for secure secret copying
-- No persistent storage of secret values
+- Copy and edit requests carry their originating vault and secret. Late results from superseded requests are ignored.
+- Add and Edit pin the destination vault and mask the value until explicitly revealed.
+- Secret values are not cached or persisted by the app. A successful copy places the value on the system clipboard.
 - Relies on Azure CLI authentication (no credential storage)
 
 ## Performance Optimizations
@@ -92,7 +92,6 @@ The application uses Tokio for async/await support, allowing non-blocking Azure 
 1. **Lazy Loading**: Secrets are only fetched when a vault is selected
 2. **Fuzzy Search**: Client-side fuzzy matching for instant search results
 3. **Efficient Rendering**: Only re-renders UI when state changes
-4. **Token Reuse**: Caches Azure AD tokens to avoid repeated authentication
 
 ## Future Considerations
 
