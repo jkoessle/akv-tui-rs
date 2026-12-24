@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use azure_core::credentials::TokenCredential;
-use azure_identity::DeveloperToolsCredential;
 use azure_security_keyvault_secrets::{ResourceExt, SecretClient};
 use futures::{TryStreamExt, future::join_all};
 use reqwest::Client;
@@ -20,7 +19,7 @@ use crate::model::{AppEvent, Request};
 /// Refresh token and return (token_string, fetched_at, ttl).
 /// Uses the SDK get_token and reads expires_on (OffsetDateTime) when available.
 pub async fn refresh_token(
-    credential: Arc<DeveloperToolsCredential>,
+    credential: Arc<dyn TokenCredential>,
 ) -> Result<(String, Instant, Duration), Box<dyn Error>> {
     debug!("Refreshing token via SDK");
     let token_response = credential
@@ -42,7 +41,7 @@ pub async fn refresh_token(
 /// Get token then discover vaults in ARM (parallel per-subscription).
 /// Returns optional token info (token_str,fetched_at,ttl) and vault list.
 pub async fn get_token_then_discover(
-    credential: Arc<DeveloperToolsCredential>,
+    credential: Arc<dyn TokenCredential>,
 ) -> Result<(Option<(String, Instant, Duration)>, Vec<(String, String)>), Box<dyn Error>> {
     // Acquire token
     let (token_str, fetched_at, ttl) = refresh_token(credential.clone()).await?;

@@ -32,7 +32,6 @@ pub struct App {
     lists: HashMap<String, u64>,
     action: Option<u64>,
     pub vault_secret_cache: HashMap<String, VaultCacheEntry>, // in-memory per-vault cache
-    pub secret_value_cache: HashMap<(String, String), String>, // (vault, secret) -> value
     pub welcome_shown_at: Instant,
 }
 
@@ -64,7 +63,6 @@ impl App {
             lists: HashMap::new(),
             action: None,
             vault_secret_cache: HashMap::new(),
-            secret_value_cache: HashMap::new(),
             welcome_shown_at: Instant::now(),
         }
     }
@@ -210,14 +208,10 @@ impl App {
                 self.action = None;
                 self.loading = false;
                 self.message = Some(match result {
-                    Ok(value) => {
-                        self.secret_value_cache
-                            .insert((request.vault.1, name.clone()), value.clone());
-                        match clipboard(value) {
-                            Ok(()) => format!("Secret '{name}' copied to clipboard"),
-                            Err(error) => error,
-                        }
-                    }
+                    Ok(value) => match clipboard(value) {
+                        Ok(()) => format!("Secret '{name}' copied to clipboard"),
+                        Err(error) => error,
+                    },
                     Err(error) => error,
                 });
             }
@@ -229,6 +223,7 @@ impl App {
                         vault: request.vault,
                         name,
                         value,
+                        reveal: false,
                     }),
                     Err(error) => self.message = Some(error),
                 }
@@ -332,8 +327,10 @@ pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
             name,
             value,
             input_mode,
+            reveal,
             ..
         } => match code {
+            KeyCode::F(2) => *reveal = !*reveal,
             KeyCode::Tab => {
                 *input_mode = match input_mode {
                     AddInputMode::Name => AddInputMode::Value,
@@ -363,13 +360,17 @@ pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
             }
             _ => {}
         },
-        Modal::Edit { value, .. } => match code {
+        Modal::Edit { value, reveal, .. } => match code {
+            KeyCode::F(2) => *reveal = !*reveal,
             KeyCode::Backspace => {
                 value.pop();
             }
             KeyCode::Char(c) => value.push(c),
             KeyCode::Enter => {
-                if let Some(Modal::Edit { vault, name, value }) = app.modal.take() {
+                if let Some(Modal::Edit {
+                    vault, name, value, ..
+                }) = app.modal.take()
+                {
                     return Some(Write::Set { vault, name, value });
                 }
             }
@@ -515,6 +516,7 @@ mod tests {
             vault: vault("a"),
             name: "key".into(),
             value: "dummy".into(),
+            reveal: false,
         });
         app.current_vault = Some(vault("b"));
         let Some(Write::Set {

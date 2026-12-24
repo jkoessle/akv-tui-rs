@@ -13,12 +13,14 @@ pub enum Modal {
         vault: Vault,
         name: String,
         value: String,
+        reveal: bool,
         input_mode: AddInputMode,
     },
     Edit {
         vault: Vault,
         name: String,
         value: String,
+        reveal: bool,
     },
     ConfirmDelete {
         vault: Vault,

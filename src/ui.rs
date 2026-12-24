@@ -217,6 +217,7 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
                 name,
                 value,
                 input_mode,
+                reveal,
             } => {
                 f.render_widget(block.title(format!("Add Secret — {}", vault.0)), area_modal);
 
@@ -247,20 +248,25 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
                 let p_name = Paragraph::new(name.as_str())
                     .block(name_block)
                     .style(name_style);
-                let p_value = Paragraph::new(value.as_str())
+                let p_value = Paragraph::new(value_text(value, *reveal))
                     .block(value_block)
                     .style(value_style);
 
                 f.render_widget(p_name, chunks[0]);
                 f.render_widget(p_value, chunks[1]);
 
-                let help_text = "Tab: Switch field | Enter: Submit | Esc: Cancel";
+                let help_text = "Tab: Field | F2: Reveal/hide | Enter: Save | Esc: Cancel";
                 let p_help = Paragraph::new(help_text)
                     .style(Style::default().fg(Color::Gray))
                     .alignment(Alignment::Center);
                 f.render_widget(p_help, chunks[2]);
             }
-            Modal::Edit { vault, name, value } => {
+            Modal::Edit {
+                vault,
+                name,
+                value,
+                reveal,
+            } => {
                 f.render_widget(
                     block.title(format!("Edit Secret — {}", vault.0)),
                     area_modal,
@@ -284,14 +290,14 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
                 let p_name = Paragraph::new(name.as_str())
                     .block(name_block)
                     .style(Style::default().fg(Color::DarkGray));
-                let p_value = Paragraph::new(value.as_str())
+                let p_value = Paragraph::new(value_text(value, *reveal))
                     .block(value_block)
                     .style(Style::default().fg(Color::Yellow));
 
                 f.render_widget(p_name, chunks[0]);
                 f.render_widget(p_value, chunks[1]);
 
-                let help_text = "Enter: Save | Esc: Cancel";
+                let help_text = "F2: Reveal/hide | Enter: Save | Esc: Cancel";
                 let p_help = Paragraph::new(help_text)
                     .style(Style::default().fg(Color::Gray))
                     .alignment(Alignment::Center);
@@ -318,6 +324,64 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
                     );
                 f.render_widget(p, area_confirm);
             }
+        }
+    }
+}
+
+fn value_text(value: &str, reveal: bool) -> &str {
+    if reveal || value.is_empty() {
+        value
+    } else {
+        "••••••••"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::handle_modal_key;
+    use crossterm::event::KeyCode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn sentinels_are_hidden_until_reveal_and_on_reopen() {
+        const VALUE: &str = "sentinel-dummy";
+        let vault = ("test-vault".into(), "https://test.example".into());
+        let mut app = App::new();
+        app.enter_vault(vault.clone());
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut render = |app: &mut App| {
+            terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        for edit in [false, true] {
+            let modal = || {
+                if edit {
+                    Modal::Edit {
+                        vault: vault.clone(),
+                        name: "key".into(),
+                        value: VALUE.into(),
+                        reveal: false,
+                    }
+                } else {
+                    Modal::Add {
+                        vault: vault.clone(),
+                        name: "key".into(),
+                        value: VALUE.into(),
+                        reveal: false,
+                        input_mode: AddInputMode::Value,
+                    }
+                }
+            };
+            app.open_modal(modal());
+            let hidden = render(&mut app);
+            assert!(hidden.contains("••••••••"));
+            assert!(!hidden.contains(VALUE));
+            handle_modal_key(&mut app, KeyCode::F(2));
+            assert!(render(&mut app).contains(VALUE));
+            handle_modal_key(&mut app, KeyCode::Esc);
+            app.open_modal(modal());
+            assert!(!render(&mut app).contains(VALUE));
         }
     }
 }

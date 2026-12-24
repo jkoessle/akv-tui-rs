@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use azure_core::credentials::TokenCredential;
 use azure_identity::DeveloperToolsCredential;
 use azure_security_keyvault_secrets::{SecretClient, models::SetSecretParameters};
 use clipboard::{ClipboardContext, ClipboardProvider};
@@ -27,7 +28,7 @@ use model::{AddInputMode, AppEvent, AppScreen, Modal, Vault};
 
 #[derive(Clone)]
 struct Service {
-    credential: Arc<DeveloperToolsCredential>,
+    credential: Arc<dyn TokenCredential>,
     tx: mpsc::UnboundedSender<AppEvent>,
 }
 
@@ -71,18 +72,6 @@ impl Service {
 
     fn read(&self, app: &mut App, vault: Vault, name: String, edit: bool) {
         let request = app.begin_action(vault);
-        if !edit {
-            if let Some(value) = app
-                .secret_value_cache
-                .get(&(request.vault.1.clone(), name.clone()))
-            {
-                app.apply_event(
-                    AppEvent::Copied(request, name, Ok(value.clone())),
-                    copy_to_clipboard,
-                );
-                return;
-            }
-        }
         app.loading = true;
         app.message = Some(
             if edit {
@@ -97,10 +86,11 @@ impl Service {
             let result = async {
                 let client = SecretClient::new(&request.vault.1, service.credential, None)?;
                 let secret = client.get_secret(&name, None).await?.into_body()?;
-                Ok::<_, azure_core::Error>(secret.value.unwrap_or_default())
+                Ok::<_, azure_core::Error>(secret.value)
             }
             .await
-            .map_err(|error| format!("Failed to get secret: {error}"));
+            .map_err(|_| "Failed to get secret".to_owned())
+            .and_then(|value| value.ok_or_else(|| "Vault returned no secret value".into()));
             let _ = service.tx.send(if edit {
                 AppEvent::Edited(request, name, result)
             } else {
@@ -141,7 +131,7 @@ impl Service {
                 Ok::<_, azure_core::Error>(())
             }
             .await
-            .map_err(|error| format!("Secret write failed: {error}"));
+            .map_err(|_| "Secret write failed".into());
             let _ = service.tx.send(AppEvent::Written(request, name, result));
         });
     }
@@ -166,7 +156,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .with_writer(move || file.try_clone().expect("log file clone"))
             .with_target(false);
         Registry::default()
-            .with(EnvFilter::new("debug"))
+            .with(EnvFilter::new("akv=debug"))
             .with(layer)
             .init();
         info!("Tracing initialized to azure_tui.log (debug)");
@@ -331,6 +321,7 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
                         vault,
                         name: String::new(),
                         value: String::new(),
+                        reveal: false,
                         input_mode: AddInputMode::Name,
                     });
                 }
@@ -377,5 +368,86 @@ fn update_search(active: &mut bool, query: &mut String, code: KeyCode) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use azure_core::credentials::{AccessToken, TokenRequestOptions};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    #[derive(Debug)]
+    struct FixtureCredential;
+
+    #[async_trait::async_trait]
+    impl TokenCredential for FixtureCredential {
+        async fn get_token(
+            &self,
+            _: &[&str],
+            _: Option<TokenRequestOptions<'_>>,
+        ) -> azure_core::Result<AccessToken> {
+            Ok(AccessToken::new(
+                "fixture-token",
+                time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn copies_are_fresh_with_or_without_refresh_and_failures_leave_clipboard_alone() {
+        let server = MockServer::start().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let service = Service {
+            credential: Arc::new(FixtureCredential),
+            tx,
+        };
+        let mut app = App::new();
+        app.enter_vault(("test-vault".into(), server.uri()));
+        app.secrets = vec!["key".into()];
+        apply_search(&mut app);
+        let mut clipboard = String::new();
+        for (code, body, expected) in [
+            (200, serde_json::json!({"value": "v1"}), "v1"),
+            (200, serde_json::json!({"value": "v2"}), "v2"),
+            (200, serde_json::json!({"value": "v2"}), "v2"),
+            (
+                403,
+                serde_json::json!({"error": {"message": "fixture-payload"}}),
+                "v2",
+            ),
+            (200, serde_json::json!({}), "v2"),
+        ] {
+            if clipboard == "v2" && code == 200 && body.get("value").is_some() {
+                let _list = Mock::given(method("GET"))
+                    .and(path("/secrets"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "value": [{"id": format!("{}/secrets/key", server.uri())}]
+                    })))
+                    .expect(1)
+                    .mount_as_scoped(&server)
+                    .await;
+                handle_key(&mut app, &service, KeyCode::Char('r'));
+                app.apply_event(rx.recv().await.unwrap(), |_| panic!("list wrote clipboard"));
+            }
+            let should_copy = code == 200 && body.get("value").is_some();
+            let _get = Mock::given(method("GET"))
+                .and(path("/secrets/key/"))
+                .respond_with(ResponseTemplate::new(code).set_body_json(body))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            handle_key(&mut app, &service, KeyCode::Enter);
+            app.apply_event(rx.recv().await.unwrap(), |value| {
+                assert!(should_copy, "failed read wrote clipboard");
+                clipboard = value;
+                Ok(())
+            });
+            assert_eq!(clipboard, expected);
+            assert!(!app.message.as_deref().unwrap().contains("fixture-payload"));
+        }
     }
 }
