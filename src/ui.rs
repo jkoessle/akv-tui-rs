@@ -213,11 +213,12 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
 
         match modal {
             Modal::Add {
+                vault,
                 name,
                 value,
                 input_mode,
             } => {
-                f.render_widget(block.title("Add Secret"), area_modal);
+                f.render_widget(block.title(format!("Add Secret — {}", vault.0)), area_modal);
 
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
@@ -259,8 +260,11 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
                     .alignment(Alignment::Center);
                 f.render_widget(p_help, chunks[2]);
             }
-            Modal::Edit { name, value } => {
-                f.render_widget(block.title("Edit Secret"), area_modal);
+            Modal::Edit { vault, name, value } => {
+                f.render_widget(
+                    block.title(format!("Edit Secret — {}", vault.0)),
+                    area_modal,
+                );
 
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
@@ -293,12 +297,12 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
                     .alignment(Alignment::Center);
                 f.render_widget(p_help, chunks[2]);
             }
-            Modal::ConfirmDelete { name } => {
+            Modal::ConfirmDelete { vault, name } => {
                 let area_confirm = centered_rect(40, 20, area);
                 f.render_widget(ratatui::widgets::Clear, area_confirm);
                 let block = Block::default()
                     .borders(Borders::ALL)
-                    .title("Confirm Delete")
+                    .title(format!("Confirm Delete — {}", vault.0))
                     .style(Style::default().bg(Color::Red));
                 let text = format!(
                     "\nAre you sure you want to delete\n'{}'?\n\n(y) Yes / (n) No",

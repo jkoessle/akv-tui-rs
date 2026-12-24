@@ -1,18 +1,27 @@
-use std::time::Duration;
 use std::time::Instant;
 
-#[derive(Debug, Clone)]
+pub type Vault = (String, String); // name, URI
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: u64,
+    pub vault: Vault,
+}
+
 pub enum Modal {
     Add {
+        vault: Vault,
         name: String,
         value: String,
         input_mode: AddInputMode,
     },
     Edit {
+        vault: Vault,
         name: String,
         value: String,
     },
     ConfirmDelete {
+        vault: Vault,
         name: String,
     },
 }
@@ -30,26 +39,17 @@ pub enum AppScreen {
     Secrets,
 }
 
-#[derive(Debug)]
 pub enum AppEvent {
-    VaultsLoaded(Vec<(String, String)>),
-    SecretsUpdated(String, Vec<String>),    // vault_name, secrets
-    CacheVaultSecrets(String, Vec<String>), // vault_name -> cached secrets (silent)
-    OpenEdit(String, String),
-    Message(String),
-    TokenCached(String, Instant, Duration), // token, fetched_at, ttl
-    SecretValueLoaded(String, String, String), // vault_name, secret_name, value
+    Discovery(u64, Result<Vec<Vault>, String>),
+    ListBatch(Request, Vec<String>),
+    ListFinished(Request, Result<Vec<String>, String>),
+    Copied(Request, String, Result<String, String>),
+    Edited(Request, String, Result<String, String>),
+    Written(Request, String, Result<(), String>),
 }
 
 #[derive(Debug, Clone)]
 pub struct VaultCacheEntry {
     pub secrets: Vec<String>,
     pub refreshed_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-pub struct TokenCache {
-    pub _token: String, // leading underscore to avoid "never read" warning
-    pub fetched_at: Instant,
-    pub ttl: Duration,
 }

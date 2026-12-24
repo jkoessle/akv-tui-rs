@@ -1,24 +1,15 @@
 use std::collections::HashMap;
-use std::convert::TryInto;
-use std::error::Error;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use azure_identity::DeveloperToolsCredential;
-use azure_security_keyvault_secrets::{SecretClient, models::SetSecretParameters};
+use crate::model::{AddInputMode, AppEvent, AppScreen, Modal, Request, Vault, VaultCacheEntry};
 use crossterm::event::KeyCode;
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::widgets::ListState;
 use throbber_widgets_tui::ThrobberState;
-use tokio::sync::mpsc::UnboundedSender;
-
-use crate::azure::list_secrets_and_cache;
-use crate::model::{AddInputMode, AppEvent, AppScreen, Modal, TokenCache, VaultCacheEntry};
 
 pub struct App {
     pub screen: AppScreen,
-    pub credential: Arc<DeveloperToolsCredential>,
     pub current_vault: Option<(String, String)>, // (name, uri)
     pub secrets: Vec<String>,
     pub displayed_secrets: Vec<String>,
@@ -36,19 +27,21 @@ pub struct App {
     pub vault_list_state: ListState,
     pub vault_search_mode: bool,
     pub vault_search_query: String,
-    pub token_cache: Option<TokenCache>, // in-memory token cache (token string stored but not used directly)
+    next_request: u64,
+    discovery: Option<u64>,
+    lists: HashMap<String, u64>,
+    action: Option<u64>,
     pub vault_secret_cache: HashMap<String, VaultCacheEntry>, // in-memory per-vault cache
     pub secret_value_cache: HashMap<(String, String), String>, // (vault, secret) -> value
     pub welcome_shown_at: Instant,
 }
 
 impl App {
-    pub fn new(credential: Arc<DeveloperToolsCredential>) -> Self {
+    pub fn new() -> Self {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         Self {
             screen: AppScreen::Welcome,
-            credential,
             current_vault: None,
             secrets: Vec::new(),
             displayed_secrets: Vec::new(),
@@ -66,7 +59,10 @@ impl App {
             vault_list_state: ListState::default(),
             vault_search_mode: false,
             vault_search_query: String::new(),
-            token_cache: None,
+            next_request: 0,
+            discovery: None,
+            lists: HashMap::new(),
+            action: None,
             vault_secret_cache: HashMap::new(),
             secret_value_cache: HashMap::new(),
             welcome_shown_at: Instant::now(),
@@ -77,20 +73,192 @@ impl App {
         self.displayed_secrets.get(self.selected).cloned()
     }
 
-    pub fn token_should_refresh(&self) -> bool {
-        match &self.token_cache {
-            None => true,
-            Some(tc) => {
-                let ttl_secs = tc.ttl.as_secs().max(1);
-                // compute 10% of TTL (at least 1s), then cap at 120s
-                let ten_percent = ttl_secs / 10;
-                let threshold_secs = ten_percent.clamp(1, 120);
-                let threshold = Duration::from_secs(threshold_secs);
-                let expires_at = tc.fetched_at + tc.ttl;
-                Instant::now() + threshold >= expires_at
-            }
-        }
+    fn request_id(&mut self) -> u64 {
+        self.next_request += 1;
+        self.next_request
     }
+
+    pub fn begin_discovery(&mut self) -> u64 {
+        let id = self.request_id();
+        self.discovery = Some(id);
+        id
+    }
+
+    fn clear_vault(&mut self) {
+        if let Some((_, uri)) = self.current_vault.take() {
+            self.lists.remove(&uri);
+        }
+        self.action = None;
+        self.modal = None;
+        self.secrets.clear();
+        self.search_query.clear();
+        self.search_mode = false;
+        apply_search(self);
+        self.loading = false;
+    }
+
+    pub fn leave_vault(&mut self) {
+        self.clear_vault();
+        self.screen = AppScreen::VaultSelection;
+    }
+
+    pub fn enter_vault(&mut self, vault: Vault) {
+        self.clear_vault();
+        self.lists.remove(&vault.1);
+        self.current_vault = Some(vault);
+        self.screen = AppScreen::Secrets;
+    }
+
+    pub fn begin_list(&mut self, vault: Vault) -> Request {
+        let id = self.request_id();
+        self.lists.insert(vault.1.clone(), id);
+        Request { id, vault }
+    }
+
+    pub fn begin_action(&mut self, vault: Vault) -> Request {
+        let id = self.request_id();
+        self.action = Some(id);
+        Request { id, vault }
+    }
+
+    pub fn open_modal(&mut self, modal: Modal) {
+        self.action = None;
+        self.loading = false;
+        self.modal = Some(modal);
+    }
+
+    fn is_current(&self, request: &Request) -> bool {
+        self.current_vault.as_ref() == Some(&request.vault)
+    }
+
+    fn owns_action(&self, request: &Request) -> bool {
+        self.is_current(request) && self.action == Some(request.id)
+    }
+
+    fn owns_list(&self, request: &Request) -> bool {
+        self.lists.get(&request.vault.1) == Some(&request.id)
+    }
+
+    fn install_names(&mut self, request: &Request, mut names: Vec<String>) {
+        names.sort_unstable();
+        if self.is_current(request) {
+            self.secrets.clone_from(&names);
+            apply_search(self);
+            self.loading = false;
+            self.message = Some(format!(
+                "Loaded {} secrets (from {})",
+                names.len(),
+                request.vault.0
+            ));
+        }
+        self.vault_secret_cache.insert(
+            request.vault.1.clone(),
+            VaultCacheEntry {
+                secrets: names,
+                refreshed_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn apply_event(
+        &mut self,
+        event: AppEvent,
+        clipboard: impl FnOnce(String) -> Result<(), String>,
+    ) -> EventEffect {
+        match event {
+            AppEvent::Discovery(id, result) if self.discovery == Some(id) => {
+                self.discovery = None;
+                if self.screen != AppScreen::Secrets {
+                    self.loading = false;
+                }
+                match result {
+                    Ok(vaults) => {
+                        self.vaults = vaults;
+                        apply_vault_search(self);
+                        if self.screen != AppScreen::Secrets {
+                            self.message = Some(if self.vaults.is_empty() {
+                                "No vaults found (press 'v' to retry)".into()
+                            } else if self.displayed_vaults.is_empty() {
+                                "No vaults match search".into()
+                            } else {
+                                format!("Discovered {} vault(s)", self.vaults.len())
+                            });
+                        }
+                        if !self.displayed_vaults.is_empty() {
+                            return EventEffect::Preload;
+                        }
+                    }
+                    Err(error) if self.screen != AppScreen::Secrets => self.message = Some(error),
+                    Err(_) => {}
+                }
+            }
+            AppEvent::ListBatch(request, names) if self.owns_list(&request) => {
+                self.install_names(&request, names);
+            }
+            AppEvent::ListFinished(request, result) if self.owns_list(&request) => {
+                self.lists.remove(&request.vault.1);
+                match result {
+                    Ok(names) => self.install_names(&request, names),
+                    Err(error) if self.is_current(&request) => {
+                        self.loading = false;
+                        self.message = Some(error);
+                    }
+                    Err(_) => {}
+                }
+            }
+            AppEvent::Copied(request, name, result) if self.owns_action(&request) => {
+                self.action = None;
+                self.loading = false;
+                self.message = Some(match result {
+                    Ok(value) => {
+                        self.secret_value_cache
+                            .insert((request.vault.1, name.clone()), value.clone());
+                        match clipboard(value) {
+                            Ok(()) => format!("Secret '{name}' copied to clipboard"),
+                            Err(error) => error,
+                        }
+                    }
+                    Err(error) => error,
+                });
+            }
+            AppEvent::Edited(request, name, result) if self.owns_action(&request) => {
+                self.action = None;
+                self.loading = false;
+                match result {
+                    Ok(value) => self.open_modal(Modal::Edit {
+                        vault: request.vault,
+                        name,
+                        value,
+                    }),
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            AppEvent::Written(request, name, result) if self.owns_action(&request) => {
+                self.action = None;
+                self.loading = false;
+                match result {
+                    Ok(()) => {
+                        self.message =
+                            Some(format!("Secret '{name}' updated in {}", request.vault.0));
+                        return EventEffect::Reload(request.vault);
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            _ => {}
+        }
+        EventEffect::None
+    }
+
+    pub fn list_pending(&self, vault: &Vault) -> bool {
+        self.lists.contains_key(&vault.1)
+    }
+}
+
+pub enum EventEffect {
+    None,
+    Preload,
+    Reload(Vault),
 }
 
 /// Apply fuzzy search to produce displayed_secrets
@@ -141,233 +309,92 @@ pub fn apply_vault_search(app: &mut App) {
     }
 }
 
-/// Handle modal keys; background tasks clone tx to avoid move errors.
-pub async fn handle_modal_key(
-    app: &mut App,
-    code: KeyCode,
-    tx: &UnboundedSender<AppEvent>,
-) -> Result<bool, Box<dyn Error>> {
-    if app.modal.is_none() {
-        return Ok(false);
+pub enum Write {
+    Set {
+        vault: Vault,
+        name: String,
+        value: String,
+    },
+    Delete {
+        vault: Vault,
+        name: String,
+    },
+}
+
+pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
+    if code == KeyCode::Esc {
+        app.modal = None;
+        app.action = None;
+        return None;
     }
-    match &mut app.modal {
-        Some(Modal::Add {
+    match app.modal.as_mut()? {
+        Modal::Add {
             name,
             value,
             input_mode,
-        }) => {
-            match code {
-                KeyCode::Esc => {
-                    app.modal = None;
-                }
-                KeyCode::Tab => {
-                    *input_mode = if *input_mode == AddInputMode::Name {
-                        AddInputMode::Value
-                    } else {
-                        AddInputMode::Name
-                    };
-                }
-                KeyCode::Backspace => match input_mode {
-                    AddInputMode::Name => {
-                        name.pop();
-                    }
-                    AddInputMode::Value => {
-                        value.pop();
-                    }
-                },
-                KeyCode::Enter => {
-                    if name.is_empty() {
-                        app.message = Some("Name cannot be empty".into());
-                    } else if app.current_vault.is_none() {
-                        app.message = Some("No vault selected".into());
-                    } else {
-                        let secret_name = name.clone();
-                        let secret_value = value.clone();
-                        let (vault_name, vault_uri) = app.current_vault.as_ref().unwrap().clone();
-                        app.modal = None;
-                        app.loading = true;
-                        app.message = Some("Creating secret...".into());
-                        let tx2 = tx.clone();
-                        let client = SecretClient::new(&vault_uri, app.credential.clone(), None)?;
-                        let client_arc = Arc::new(client);
-                        tokio::spawn(async move {
-                            let params = SetSecretParameters {
-                                value: Some(secret_value),
-                                ..Default::default()
-                            };
-                            match params.try_into() {
-                                Ok(p) => match client_arc.set_secret(&secret_name, p, None).await {
-                                    Ok(resp) => {
-                                        let _ = resp.into_body();
-                                        let _ = tx2.send(AppEvent::Message(format!(
-                                            "Secret '{}' created/updated",
-                                            secret_name
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx2.send(AppEvent::Message(format!(
-                                            "Failed to set secret: {}",
-                                            e
-                                        )));
-                                    }
-                                },
-                                Err(e) => {
-                                    let _ = tx2.send(AppEvent::Message(format!(
-                                        "Failed to prepare secret params: {}",
-                                        e
-                                    )));
-                                }
-                            }
-                            // refresh and cache
-                            let _ = list_secrets_and_cache(
-                                client_arc.clone(),
-                                tx2.clone(),
-                                vault_name.clone(),
-                            )
-                            .await;
-                        });
-                    }
-                }
-                KeyCode::Char(c) => match input_mode {
-                    AddInputMode::Name => name.push(c),
-                    AddInputMode::Value => value.push(c),
-                },
-                _ => {}
+            ..
+        } => match code {
+            KeyCode::Tab => {
+                *input_mode = match input_mode {
+                    AddInputMode::Name => AddInputMode::Value,
+                    AddInputMode::Value => AddInputMode::Name,
+                };
             }
-            Ok(true)
-        }
-        Some(Modal::Edit { name, value }) => {
-            match code {
-                KeyCode::Esc => {
-                    app.modal = None;
+            KeyCode::Backspace => {
+                match input_mode {
+                    AddInputMode::Name => name,
+                    AddInputMode::Value => value,
                 }
-                KeyCode::Backspace => {
-                    value.pop();
-                }
-                KeyCode::Enter => {
-                    if app.current_vault.is_none() {
-                        app.message = Some("No vault selected".into());
-                    } else {
-                        let (vault_name, vault_uri) = app.current_vault.as_ref().unwrap().clone();
-                        let client = SecretClient::new(&vault_uri, app.credential.clone(), None)?;
-                        let client_arc = Arc::new(client);
-                        let name_clone = name.clone();
-                        let value_clone = value.clone();
-                        app.modal = None;
-                        app.loading = true;
-                        app.message = Some("Updating secret...".into());
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            let params = SetSecretParameters {
-                                value: Some(value_clone),
-                                ..Default::default()
-                            };
-                            match params.try_into() {
-                                Ok(p) => match client_arc.set_secret(&name_clone, p, None).await {
-                                    Ok(resp) => {
-                                        let _ = resp.into_body();
-                                        let _ = tx2.send(AppEvent::Message(format!(
-                                            "Secret '{}' updated",
-                                            name_clone
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx2.send(AppEvent::Message(format!(
-                                            "Failed to update secret: {}",
-                                            e
-                                        )));
-                                    }
-                                },
-                                Err(e) => {
-                                    let _ = tx2.send(AppEvent::Message(format!(
-                                        "Failed to prepare secret params: {}",
-                                        e
-                                    )));
-                                }
-                            }
-                            let _ = list_secrets_and_cache(
-                                client_arc.clone(),
-                                tx2.clone(),
-                                vault_name.clone(),
-                            )
-                            .await;
-                        });
-                    }
-                }
-                KeyCode::Char(c) => {
-                    value.push(c);
-                }
-                _ => {}
+                .pop();
             }
-            Ok(true)
-        }
-        Some(Modal::ConfirmDelete { name }) => {
-            match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    if let Some((vault_name, vault_uri)) = &app.current_vault {
-                        let client = SecretClient::new(vault_uri, app.credential.clone(), None)?;
-                        let client_arc = Arc::new(client);
-                        let name_clone = name.clone();
-                        let vault_name = vault_name.clone();
-                        app.modal = None;
-                        app.loading = true;
-                        app.message = Some("Deleting secret...".into());
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            match client_arc.delete_secret(&name_clone, None).await {
-                                Ok(_) => {
-                                    let _ = tx2.send(AppEvent::Message(format!(
-                                        "Deleted '{}'. (soft-delete)",
-                                        name_clone
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = tx2.send(AppEvent::Message(format!(
-                                        "Failed to delete: {}",
-                                        e
-                                    )));
-                                }
-                            }
-                            let _ = list_secrets_and_cache(
-                                client_arc.clone(),
-                                tx2.clone(),
-                                vault_name.clone(),
-                            )
-                            .await;
-                        });
-                    } else {
-                        app.message = Some("No vault selected".into());
-                        app.modal = None;
-                    }
-                }
-                KeyCode::Esc | KeyCode::Char('n') => {
-                    app.modal = None;
-                }
-                _ => {}
+            KeyCode::Char(c) => match input_mode {
+                AddInputMode::Name => name,
+                AddInputMode::Value => value,
             }
-            Ok(true)
-        }
-        None => Ok(false),
+            .push(c),
+            KeyCode::Enter if name.is_empty() => app.message = Some("Name cannot be empty".into()),
+            KeyCode::Enter => {
+                if let Some(Modal::Add {
+                    vault, name, value, ..
+                }) = app.modal.take()
+                {
+                    return Some(Write::Set { vault, name, value });
+                }
+            }
+            _ => {}
+        },
+        Modal::Edit { value, .. } => match code {
+            KeyCode::Backspace => {
+                value.pop();
+            }
+            KeyCode::Char(c) => value.push(c),
+            KeyCode::Enter => {
+                if let Some(Modal::Edit { vault, name, value }) = app.modal.take() {
+                    return Some(Write::Set { vault, name, value });
+                }
+            }
+            _ => {}
+        },
+        Modal::ConfirmDelete { .. } => match code {
+            KeyCode::Char('n') | KeyCode::Char('N') => app.modal = None,
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if let Some(Modal::ConfirmDelete { vault, name }) = app.modal.take() {
+                    return Some(Write::Delete { vault, name });
+                }
+            }
+            _ => {}
+        },
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Helper to create a dummy credential (we won't actually use it for network calls here)
-    fn create_dummy_credential() -> Arc<DeveloperToolsCredential> {
-        // DeveloperToolsCredential doesn't have a simple no-op constructor that's public and easy to mock without context,
-        // but we only need it to satisfy the struct definition.
-        // We can use a real one since we won't call methods on it in these tests.
-        // In local dev env this might try to actually authorize if used, but we won't use it.
-        // new() returns Result, so we unwrap for tests.
-        DeveloperToolsCredential::new(None).expect("Failed to create dummy credential")
-    }
-
     #[test]
     fn test_apply_search_filtering() {
-        let mut app = App::new(create_dummy_credential());
+        let mut app = App::new();
         app.secrets = vec![
             "production-db-password".to_string(),
             "staging-db-password".to_string(),
@@ -406,43 +433,99 @@ mod tests {
         assert_eq!(app.displayed_secrets.len(), 4);
     }
 
+    fn vault(name: &str) -> Vault {
+        (name.into(), format!("https://{name}.example"))
+    }
+
+    fn no_copy(_: String) -> Result<(), String> {
+        panic!("unexpected clipboard write");
+    }
+
     #[test]
-    fn test_token_should_refresh() {
-        let mut app = App::new(create_dummy_credential());
+    fn late_edit_is_ignored_after_returning_to_the_same_vault() {
+        let mut app = App::new();
+        app.enter_vault(vault("a"));
+        let request = app.begin_action(vault("a"));
+        app.leave_vault();
+        app.enter_vault(vault("b"));
+        app.leave_vault();
+        app.enter_vault(vault("a"));
+        app.apply_event(
+            AppEvent::Edited(request, "key".into(), Ok("dummy".into())),
+            no_copy,
+        );
+        assert!(app.modal.is_none());
+    }
 
-        // Case 1: No cache -> should refresh
-        app.token_cache = None;
-        assert!(app.token_should_refresh());
+    #[test]
+    fn only_latest_copy_can_write_clipboard() {
+        let mut app = App::new();
+        app.enter_vault(vault("a"));
+        let first = app.begin_action(vault("a"));
+        let latest = app.begin_action(vault("a"));
+        let mut clipboard = String::new();
+        app.apply_event(
+            AppEvent::Copied(latest, "second".into(), Ok("new".into())),
+            |value| {
+                clipboard = value;
+                Ok(())
+            },
+        );
+        app.apply_event(
+            AppEvent::Copied(first, "first".into(), Ok("old".into())),
+            no_copy,
+        );
+        assert_eq!(clipboard, "new");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Secret 'second' copied to clipboard")
+        );
+    }
 
-        // Case 2: Fresh token (fetched 1s ago, valid for 1 hour)
-        // Threshold is 10% of 3600 = 360s, capped at 120s.
-        // Expires in 3599s. Now < Expires - 120.
-        let now = Instant::now();
-        app.token_cache = Some(TokenCache {
-            _token: "fake".to_string(),
-            fetched_at: now - Duration::from_secs(1),
-            ttl: Duration::from_secs(3600),
+    #[test]
+    fn failed_load_never_leaves_previous_vaults_rows_actionable() {
+        let mut app = App::new();
+        app.enter_vault(vault("a"));
+        let old = app.begin_list(vault("a"));
+        app.apply_event(
+            AppEvent::ListBatch(old.clone(), vec!["a-key".into()]),
+            no_copy,
+        );
+        assert_eq!(app.selected_name().as_deref(), Some("a-key"));
+        app.leave_vault();
+        app.enter_vault(vault("b"));
+        let current = app.begin_list(vault("b"));
+        app.apply_event(
+            AppEvent::ListFinished(current, Err("denied".into())),
+            no_copy,
+        );
+        app.apply_event(
+            AppEvent::ListFinished(old, Ok(vec!["late-a-key".into()])),
+            no_copy,
+        );
+        assert_eq!(app.selected_name(), None);
+        assert_eq!(app.message.as_deref(), Some("denied"));
+    }
+
+    #[test]
+    fn saving_pins_the_vault_that_opened_the_modal() {
+        let mut app = App::new();
+        app.enter_vault(vault("a"));
+        app.open_modal(Modal::Edit {
+            vault: vault("a"),
+            name: "key".into(),
+            value: "dummy".into(),
         });
-        assert!(!app.token_should_refresh());
-
-        // Case 3: Expiring soon
-        // TTL 3600, limit is 120s.
-        // Set fetched_at so it expires in 60s.
-        // fetched_at = now - (3600 - 60) = now - 3540
-        app.token_cache = Some(TokenCache {
-            _token: "fake".to_string(),
-            fetched_at: now - Duration::from_secs(3540),
-            ttl: Duration::from_secs(3600),
-        });
-        // 60s remaining < 120s threshold -> should refresh
-        assert!(app.token_should_refresh());
-
-        // Case 4: Expired
-        app.token_cache = Some(TokenCache {
-            _token: "fake".to_string(),
-            fetched_at: now - Duration::from_secs(4000),
-            ttl: Duration::from_secs(3600),
-        });
-        assert!(app.token_should_refresh());
+        app.current_vault = Some(vault("b"));
+        let Some(Write::Set {
+            vault: destination,
+            name,
+            ..
+        }) = handle_modal_key(&mut app, KeyCode::Enter)
+        else {
+            panic!("expected a write");
+        };
+        assert_eq!(destination, vault("a"));
+        assert_eq!(name, "key");
     }
 }

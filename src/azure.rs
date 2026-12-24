@@ -11,12 +11,11 @@ use futures::{TryStreamExt, future::join_all};
 use reqwest::Client;
 use serde_json::Value;
 use time::OffsetDateTime;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task;
 use tracing::debug;
 
-use crate::model::AppEvent;
+use crate::model::{AppEvent, Request};
 
 /// Refresh token and return (token_string, fetched_at, ttl).
 /// Uses the SDK get_token and reads expires_on (OffsetDateTime) when available.
@@ -263,101 +262,22 @@ mod tests {
     }
 }
 
-/// Incrementally list secrets and send updates for the given vault back to UI.
-/// Also sends CacheVaultSecrets for silent caching.
-pub async fn list_secrets_incremental(
-    client: Arc<SecretClient>,
-    tx: UnboundedSender<AppEvent>,
-    vault_name: String,
-) -> Result<(), Box<dyn Error>> {
-    debug!("Starting incremental list for vault '{}'", vault_name);
+pub async fn list_secrets(
+    client: SecretClient,
+    tx: &UnboundedSender<AppEvent>,
+    request: &Request,
+    incremental: bool,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let mut pager = client.list_secret_properties(None)?.into_stream();
     let mut names = Vec::new();
     const BATCH: usize = 20;
     while let Some(item) = pager.try_next().await? {
         if let Ok(rid) = item.resource_id() {
             names.push(rid.name);
-        }
-        if names.len() % BATCH == 0 {
-            let mut sorted = names.clone();
-            sorted.sort();
-            let _ = tx.send(AppEvent::SecretsUpdated(vault_name.clone(), sorted.clone()));
-            let _ = tx.send(AppEvent::CacheVaultSecrets(
-                vault_name.clone(),
-                names.clone(),
-            ));
-        }
-    }
-    names.sort();
-    let _ = tx.send(AppEvent::SecretsUpdated(vault_name.clone(), names.clone()));
-    let _ = tx.send(AppEvent::CacheVaultSecrets(vault_name.clone(), names));
-    debug!("Completed incremental list for vault '{}'", vault_name);
-    Ok(())
-}
-
-/// List secrets fully and update cache (used after write/delete to ensure cache is fresh).
-pub async fn list_secrets_and_cache(
-    client: Arc<SecretClient>,
-    tx: UnboundedSender<AppEvent>,
-    vault_name: String,
-) -> Result<(), Box<dyn Error>> {
-    debug!("Starting full list+cache for vault '{}'", vault_name);
-    let mut pager = client.list_secret_properties(None)?.into_stream();
-    let mut names = Vec::new();
-    while let Some(item) = pager.try_next().await? {
-        if let Ok(rid) = item.resource_id() {
-            names.push(rid.name);
-        }
-    }
-    names.sort();
-    let _ = tx.send(AppEvent::CacheVaultSecrets(
-        vault_name.clone(),
-        names.clone(),
-    ));
-    let _ = tx.send(AppEvent::SecretsUpdated(vault_name.clone(), names));
-    debug!("Completed full list+cache for vault '{}'", vault_name);
-    Ok(())
-}
-
-/// Preload secrets for all vaults using bounded concurrency and populate cache silently.
-pub async fn preload_all_vaults(
-    credential: Arc<DeveloperToolsCredential>,
-    tx: UnboundedSender<AppEvent>,
-    vaults: Vec<(String, String)>,
-    sem: Arc<Semaphore>,
-) {
-    debug!("preload_all_vaults: starting, {} vaults", vaults.len());
-    let client_cred = credential;
-    let mut handles = Vec::new();
-    for (name, uri) in vaults.into_iter() {
-        let tx2 = tx.clone();
-        let permit = sem.clone();
-        let name_clone = name.clone();
-        let uri_clone = uri.clone();
-        let cred = client_cred.clone();
-        let handle = tokio::spawn(async move {
-            let _p = permit.acquire_owned().await.expect("semaphore");
-            debug!("Preloading vault '{}' (uri={})", name_clone, uri_clone);
-            match SecretClient::new(&uri_clone, cred.clone(), None) {
-                Ok(client) => {
-                    let client_arc = Arc::new(client);
-                    if let Err(e) =
-                        list_secrets_and_cache(client_arc, tx2.clone(), name_clone.clone()).await
-                    {
-                        debug!("Preload failed for {}: {}", name_clone, e);
-                    } else {
-                        debug!("Preload succeeded for {}", name_clone);
-                    }
-                }
-                Err(e) => {
-                    debug!("Failed to create client for {}: {}", name_clone, e);
-                }
+            if incremental && names.len() % BATCH == 0 {
+                let _ = tx.send(AppEvent::ListBatch(request.clone(), names.clone()));
             }
-        });
-        handles.push(handle);
+        }
     }
-    for h in handles {
-        let _ = h.await;
-    }
-    debug!("preload_all_vaults: done");
+    Ok(names)
 }
