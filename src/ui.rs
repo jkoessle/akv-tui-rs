@@ -8,15 +8,16 @@ use ratatui::{
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
 use crate::app::App;
-use crate::model::{AddInputMode, AppScreen, Modal};
+use crate::model::{AddInputMode, AppScreen, Modal, Picker};
 
 const MIN_WIDTH: u16 = 58;
 const MIN_HEIGHT: u16 = 14;
-const HELP: [&str; 9] = [
+const HELP: [&str; 10] = [
     "↑/↓ or j/k    Move selection",
     "/            Edit filter",
     "Esc          Clear filter / close dialog",
     "Enter        Open vault / copy secret",
+    "Ctrl+P       Find secrets in vaults opened this session",
     "v            Back to vaults / rediscover",
     "r            Refresh secret names",
     "a / e / d    Add / edit / delete secret",
@@ -69,7 +70,7 @@ pub fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
             if app.vault_search_mode {
                 "↑/↓ Select   Enter Apply filter   Esc Clear"
             } else {
-                "Enter Open vault   / Filter   ? Help"
+                "Enter Open   / Filter   Ctrl+P Pick   ? Help"
             }
         }
         AppScreen::Secrets => {
@@ -100,9 +101,9 @@ pub fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
             if app.search_mode {
                 "↑/↓ Select   Enter Apply filter   Esc Clear"
             } else if app.has_complete_list() {
-                "Enter Copy   / Filter   v Vaults   ? Help"
+                "Enter Copy   / Filter   v Vaults   Ctrl+P Pick   ? Help"
             } else {
-                "r Retry / refresh   / Filter   v Vaults   ? Help"
+                "r Retry   / Filter   v Vaults   Ctrl+P Pick   ? Help"
             }
         }
     };
@@ -128,7 +129,7 @@ pub fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
         Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
         keys,
     );
-    if let Some(modal) = &app.modal {
+    if let Some(modal) = &mut app.modal {
         if let Some(dialog) = modal_area(area, modal) {
             draw_modal(f, dialog, modal);
         } else {
@@ -171,6 +172,7 @@ pub fn modal_area(area: Rect, modal: &Modal) -> Option<Rect> {
     let width = (area.width - 2).min(76);
     let height = match modal {
         Modal::Help => HELP.len() as u16 + 2,
+        Modal::Picker(_) => (area.height - 2).min(16),
         Modal::ConfirmDelete { name, .. } => name_rows(name, width - 4) + 6,
         Modal::Add { name, .. } | Modal::Edit { name, .. } => name_rows(name, width - 6) + 9,
     };
@@ -184,9 +186,10 @@ pub fn modal_area(area: Rect, modal: &Modal) -> Option<Rect> {
     })
 }
 
-fn draw_modal(f: &mut Frame<'_>, area: Rect, modal: &Modal) {
+fn draw_modal(f: &mut Frame<'_>, area: Rect, modal: &mut Modal) {
     let title = match modal {
         Modal::Help => "Shortcuts (Esc to close)".into(),
+        Modal::Picker(_) => "Quick picker".into(),
         Modal::Add { vault, .. } => format!("Add secret — {}", vault.0),
         Modal::Edit { vault, .. } => format!("Edit secret — {}", vault.0),
         Modal::ConfirmDelete { .. } => "Confirm delete".into(),
@@ -199,6 +202,7 @@ fn draw_modal(f: &mut Frame<'_>, area: Rect, modal: &Modal) {
     f.render_widget(block, area);
     match modal {
         Modal::Help => f.render_widget(Paragraph::new(HELP.map(Line::from).to_vec()), inner),
+        Modal::Picker(picker) => draw_picker(f, inner, picker),
         Modal::ConfirmDelete { vault, name } => {
             let [target, name_area, _, choices] = Layout::vertical([
                 Constraint::Length(2),
@@ -235,6 +239,54 @@ fn draw_modal(f: &mut Frame<'_>, area: Rect, modal: &Modal) {
             draw_form(f, inner, name, value_text(value, *reveal), None);
         }
     }
+}
+
+fn draw_picker(f: &mut Frame<'_>, area: Rect, picker: &mut Picker) {
+    let [query, rows, selected, help] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(4),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            "Find: ".into(),
+            picker.query.as_str().into(),
+            "_".into(),
+        ])),
+        query,
+    );
+    if picker.entries.is_empty() {
+        f.render_widget(Paragraph::new("Open a vault to search its secrets"), rows);
+    } else if picker.matches.is_empty() {
+        f.render_widget(Paragraph::new("No matching secrets"), rows);
+    } else {
+        let results = List::new(
+            picker
+                .matches
+                .iter()
+                .map(|&(index, _)| picker.entries[index].label.as_str()),
+        )
+        .highlight_symbol("› ")
+        .highlight_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        f.render_stateful_widget(results, rows, &mut picker.list_state);
+        if let Some(&entry) = picker
+            .list_state
+            .selected()
+            .and_then(|index| picker.matches.get(index))
+        {
+            f.render_widget(
+                Paragraph::new(picker.entries[entry.0].label.as_str()).wrap(Wrap { trim: false }),
+                selected,
+            );
+        }
+    }
+    f.render_widget(Paragraph::new("↑/↓ Select   Enter Copy   Esc Close"), help);
 }
 
 fn draw_form(f: &mut Frame<'_>, area: Rect, name: &str, value: &str, input: Option<&AddInputMode>) {

@@ -32,15 +32,15 @@ pub async fn discover(credential: &dyn TokenCredential) -> Result<Discovery, Str
                 .output()
         })
         .await;
-        if let Ok(Ok(output)) = output {
-            if output.status.success() {
-                let body: Value = serde_json::from_slice(&output.stdout)
-                    .map_err(|_| "Azure CLI returned invalid JSON")?;
-                discovery.vaults = parse_vaults(
-                    body.as_array()
-                        .ok_or("Expected a vault list from Azure CLI")?,
-                )?;
-            }
+        if let Ok(Ok(output)) = output
+            && output.status.success()
+        {
+            let body: Value = serde_json::from_slice(&output.stdout)
+                .map_err(|_| "Azure CLI returned invalid JSON")?;
+            discovery.vaults = parse_vaults(
+                body.as_array()
+                    .ok_or("Expected a vault list from Azure CLI")?,
+            )?;
         }
     }
     Ok(discovery)
@@ -155,6 +155,29 @@ async fn discover_resources(
     discovery.vaults.sort_unstable();
     discovery.vaults.dedup();
     Ok(discovery)
+}
+
+pub async fn list_secrets(
+    client: SecretClient,
+    tx: &UnboundedSender<AppEvent>,
+    request: &Request,
+) -> Result<(), Box<dyn Error>> {
+    let mut pager = client.list_secret_properties(None)?.into_stream();
+    let mut names = Vec::new();
+    const BATCH: usize = 20;
+    while let Some(item) = pager.try_next().await? {
+        names.push(item.resource_id()?.name);
+        if names.len() == BATCH {
+            let _ = tx.send(AppEvent::ListBatch(
+                request.clone(),
+                std::mem::take(&mut names),
+            ));
+        }
+    }
+    if !names.is_empty() {
+        let _ = tx.send(AppEvent::ListBatch(request.clone(), names));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -319,27 +342,4 @@ mod tests {
         assert!(result.vaults.is_empty());
         assert_eq!(result.failed_subscriptions, 0);
     }
-}
-
-pub async fn list_secrets(
-    client: SecretClient,
-    tx: &UnboundedSender<AppEvent>,
-    request: &Request,
-) -> Result<(), Box<dyn Error>> {
-    let mut pager = client.list_secret_properties(None)?.into_stream();
-    let mut names = Vec::new();
-    const BATCH: usize = 20;
-    while let Some(item) = pager.try_next().await? {
-        names.push(item.resource_id()?.name);
-        if names.len() == BATCH {
-            let _ = tx.send(AppEvent::ListBatch(
-                request.clone(),
-                std::mem::take(&mut names),
-            ));
-        }
-    }
-    if !names.is_empty() {
-        let _ = tx.send(AppEvent::ListBatch(request.clone(), names));
-    }
-    Ok(())
 }

@@ -162,18 +162,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     service.discover(&mut app);
 
-    enable_raw_mode()?;
-    let result = run_terminal(&mut app, &service, rx).await;
-    let leave_screen = execute!(std::io::stdout(), LeaveAlternateScreen, Show);
-    let restore_input = disable_raw_mode();
-    result.and(leave_screen).and(restore_input)?;
+    run_terminal(&mut app, &service, rx, copy_to_clipboard).await?;
     Ok(())
 }
 
 async fn run_terminal(
     app: &mut App,
     service: &Service,
+    rx: mpsc::UnboundedReceiver<AppEvent>,
+    clipboard: impl FnMut(String) -> Result<(), String>,
+) -> std::io::Result<()> {
+    enable_raw_mode()?;
+    let result = terminal_events(app, service, rx, clipboard).await;
+    let leave_screen = execute!(std::io::stdout(), LeaveAlternateScreen, Show);
+    let restore_input = disable_raw_mode();
+    result.and(leave_screen).and(restore_input)
+}
+
+async fn terminal_events(
+    app: &mut App,
+    service: &Service,
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
+    mut clipboard: impl FnMut(String) -> Result<(), String>,
 ) -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -198,9 +208,9 @@ async fn run_terminal(
                 },
                 event = rx.recv() => {
                     let Some(event) = event else { return Ok(()) };
-                    let mut redraw = apply_service_event(app, service, event);
+                    let mut redraw = apply_service_event(app, service, event, &mut clipboard);
                     while let Ok(event) = rx.try_recv() {
-                        redraw |= apply_service_event(app, service, event);
+                        redraw |= apply_service_event(app, service, event, &mut clipboard);
                     }
                     if redraw {
                         break;
@@ -215,8 +225,13 @@ async fn run_terminal(
     }
 }
 
-fn apply_service_event(app: &mut App, service: &Service, event: AppEvent) -> bool {
-    match app.apply_event(event, copy_to_clipboard) {
+fn apply_service_event(
+    app: &mut App,
+    service: &Service,
+    event: AppEvent,
+    clipboard: impl FnOnce(String) -> Result<(), String>,
+) -> bool {
+    match app.apply_event(event, clipboard) {
         EventEffect::Ignored => false,
         EventEffect::Changed => true,
         EventEffect::Reload(vault) => {
@@ -227,18 +242,39 @@ fn apply_service_event(app: &mut App, service: &Service, event: AppEvent) -> boo
 }
 
 fn handle_key(app: &mut App, service: &Service, key: KeyEvent, area: Rect) -> bool {
-    if key.kind == KeyEventKind::Release
-        || key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-    {
+    if key.kind == KeyEventKind::Release {
         return true;
     }
     let code = key.code;
-    if let Some(modal) = &app.modal {
-        let can_use_modal = code == KeyCode::Esc || ui::modal_area(area, modal).is_some();
-        if can_use_modal && let Some(write) = handle_modal_key(app, code) {
-            service.write(app, write);
+    if code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
+        if app.modal.is_none() && !app.filter_editing() && ui::fits(area) {
+            app.open_picker();
+        }
+        return true;
+    }
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return true;
+    }
+    if let Some(modal) = &mut app.modal {
+        if code == KeyCode::Esc {
+            handle_modal_key(app, code);
+        } else if ui::modal_area(area, modal).is_some() {
+            if let Modal::Picker(picker) = modal {
+                if code == KeyCode::Enter {
+                    if let Some((vault, name)) = picker.selected() {
+                        let (vault, name) = (vault.clone(), name.to_owned());
+                        app.modal = None;
+                        service.read(app, vault, name, false);
+                    }
+                } else {
+                    picker.handle_key(code);
+                }
+            } else if let Some(write) = handle_modal_key(app, code) {
+                service.write(app, write);
+            }
         }
         return true;
     }
@@ -272,10 +308,9 @@ fn handle_key(app: &mut App, service: &Service, key: KeyEvent, area: Rect) -> bo
                     .selected()
                     .and_then(|index| app.displayed_vaults.get(index))
                     .cloned()
+                    && app.enter_vault(vault.clone())
                 {
-                    if app.enter_vault(vault.clone()) {
-                        service.list(app, vault);
-                    }
+                    service.list(app, vault);
                 }
             }
             KeyCode::Char('v') => service.discover(app),
@@ -369,6 +404,7 @@ fn handle_filter(app: &mut App, code: KeyCode) -> bool {
 mod tests {
     use super::*;
     use azure_core::credentials::{AccessToken, TokenRequestOptions};
+    use ratatui::backend::TestBackend;
 
     const VIEW: Rect = Rect::new(0, 0, 80, 24);
 
@@ -537,6 +573,130 @@ mod tests {
         let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         assert!(handle_key(&mut app, &service, escape, tiny));
         assert!(app.modal.is_none());
+    }
+
+    fn picker_key(app: &mut App, service: &Service) -> bool {
+        handle_key(
+            app,
+            service,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            VIEW,
+        )
+    }
+
+    #[tokio::test]
+    async fn picker_copies_only_the_chosen_pair_and_preserves_the_previous_list() {
+        let prod_server = MockServer::start().await;
+        let qa_server = MockServer::start().await;
+        let prod = ("prod-vault".into(), prod_server.uri());
+        let qa = ("qa-vault".into(), qa_server.uri());
+        for server in [&prod_server, &qa_server] {
+            Mock::given(method("GET"))
+                .and(path("/secrets"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "value": [{"id": format!("{}/secrets/db-password", server.uri())}]
+                })))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let _get = Mock::given(method("GET"))
+            .and(path("/secrets/db-password/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"value": "dummy-prod"})),
+            )
+            .expect(1)
+            .mount_as_scoped(&prod_server)
+            .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let service = Service {
+            credential: Arc::new(FixtureCredential),
+            tx,
+        };
+        let mut app = App::new();
+        app.vaults = vec![prod, qa];
+        apply_vault_search(&mut app);
+
+        picker_key(&mut app, &service);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw_ui(frame, &mut app)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .to_string()
+                .contains("Open a vault to search its secrets")
+        );
+        press(&mut app, &service, KeyCode::Enter);
+        assert!(matches!(app.modal, Some(Modal::Picker(_))));
+        press(&mut app, &service, KeyCode::Esc);
+
+        press(&mut app, &service, KeyCode::Enter);
+        finish_list(&mut app, &mut rx).await;
+        press(&mut app, &service, KeyCode::Char('v'));
+        press(&mut app, &service, KeyCode::Down);
+        press(&mut app, &service, KeyCode::Enter);
+        finish_list(&mut app, &mut rx).await;
+
+        press(&mut app, &service, KeyCode::Char('/'));
+        picker_key(&mut app, &service);
+        assert!(app.modal.is_none());
+        for code in [KeyCode::Char('d'), KeyCode::Char('b'), KeyCode::Enter] {
+            press(&mut app, &service, code);
+        }
+        picker_key(&mut app, &service);
+        terminal.draw(|frame| ui::draw_ui(frame, &mut app)).unwrap();
+        let display = terminal.backend().to_string();
+        assert!(display.contains("prod-vault / db-password"));
+        assert!(display.contains("qa-vault / db-password"));
+        press(&mut app, &service, KeyCode::Down);
+        press(&mut app, &service, KeyCode::Char('z'));
+        press(&mut app, &service, KeyCode::Enter);
+        terminal.draw(|frame| ui::draw_ui(frame, &mut app)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .to_string()
+                .contains("No matching secrets")
+        );
+        press(&mut app, &service, KeyCode::Esc);
+        assert_eq!(app.screen, AppScreen::Secrets);
+        assert_eq!(app.search_query, "db");
+        assert_eq!(app.selected_name().as_deref(), Some("db-password"));
+
+        // The target stays explicit even from the vault list, where no vault is current.
+        press(&mut app, &service, KeyCode::Char('v'));
+        picker_key(&mut app, &service);
+        for c in "prod db".chars() {
+            press(&mut app, &service, KeyCode::Char(c));
+        }
+        terminal.draw(|frame| ui::draw_ui(frame, &mut app)).unwrap();
+        let display = terminal.backend().to_string();
+        assert!(display.contains("prod-vault / db-password"));
+        assert!(!display.contains("qa-vault / db-password"));
+        assert_eq!(prod_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(qa_server.received_requests().await.unwrap().len(), 1);
+        assert!(rx.try_recv().is_err());
+
+        press(&mut app, &service, KeyCode::Enter);
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut writes = Vec::new();
+        apply_service_event(&mut app, &service, event, |value| {
+            writes.push(value);
+            Ok(())
+        });
+        assert_eq!(writes, ["dummy-prod"]);
+        assert!(app.modal.is_none());
+        assert_eq!(app.screen, AppScreen::VaultSelection);
+        assert_eq!(app.vault_list_state.selected(), Some(1));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Copied 'db-password' from prod-vault")
+        );
+        assert_eq!(qa_server.received_requests().await.unwrap().len(), 1);
     }
 
     async fn finish_list(app: &mut App, rx: &mut mpsc::UnboundedReceiver<AppEvent>) {

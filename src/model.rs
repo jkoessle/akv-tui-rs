@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use ratatui::widgets::ListState;
+
 pub type Vault = (String, String); // name, URI
 
 pub struct Discovery {
@@ -15,6 +17,7 @@ pub struct Request {
 
 pub enum Modal {
     Help,
+    Picker(Picker),
     Add {
         vault: Vault,
         name: String,
@@ -32,6 +35,20 @@ pub enum Modal {
         vault: Vault,
         name: String,
     },
+}
+
+#[derive(Default)]
+pub struct Picker {
+    pub query: String,
+    pub list_state: ListState,
+    pub entries: Vec<PickerEntry>,
+    pub matches: Vec<(usize, i64)>,
+    pub vaults: Vec<Vault>,
+}
+
+pub struct PickerEntry {
+    pub vault_index: usize,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

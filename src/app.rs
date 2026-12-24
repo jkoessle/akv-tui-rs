@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::model::{AddInputMode, AppEvent, AppScreen, Modal, Request, Vault, VaultCacheEntry};
+use crate::model::{
+    AddInputMode, AppEvent, AppScreen, Modal, Picker, PickerEntry, Request, Vault, VaultCacheEntry,
+};
 use crossterm::event::KeyCode;
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -30,7 +32,7 @@ pub struct App {
     discovery_message: String,
     list: Option<ListLoad>,
     list_incomplete: bool,
-    action: Option<u64>,
+    action: Option<Request>,
     vault_secret_cache: HashMap<String, VaultCacheEntry>,
 }
 
@@ -147,10 +149,11 @@ impl App {
     }
 
     pub fn loading(&self) -> bool {
-        match self.screen {
-            AppScreen::VaultSelection => self.discovery.is_some(),
-            AppScreen::Secrets => self.list.is_some() || self.action.is_some(),
-        }
+        self.action.is_some()
+            || match self.screen {
+                AppScreen::VaultSelection => self.discovery.is_some(),
+                AppScreen::Secrets => self.list.is_some(),
+            }
     }
 
     pub fn begin_list(&mut self, vault: Vault) -> Request {
@@ -175,9 +178,12 @@ impl App {
     }
 
     pub fn begin_action(&mut self, vault: Vault) -> Request {
-        let id = self.request_id();
-        self.action = Some(id);
-        Request { id, vault }
+        let request = Request {
+            id: self.request_id(),
+            vault,
+        };
+        self.action = Some(request.clone());
+        request
     }
 
     pub fn open_modal(&mut self, modal: Modal) {
@@ -185,12 +191,58 @@ impl App {
         self.modal = Some(modal);
     }
 
+    pub fn filter_editing(&self) -> bool {
+        match self.screen {
+            AppScreen::VaultSelection => self.vault_search_mode,
+            AppScreen::Secrets => self.search_mode,
+        }
+    }
+
+    pub fn open_picker(&mut self) {
+        self.open_modal(Modal::Picker(Picker::default()));
+        self.reindex_picker();
+    }
+
+    fn reindex_picker(&mut self) {
+        let Some(Modal::Picker(picker)) = &mut self.modal else {
+            return;
+        };
+        let previous = picker
+            .selected()
+            .map(|(vault, name)| (vault.1.clone(), name.to_owned()));
+        picker.list_state = ListState::default();
+        picker.matches.clear();
+        picker.entries.clear();
+        picker.vaults.clear();
+        for vault in &self.vaults {
+            let Some(entry) = self.vault_secret_cache.get(&vault.1) else {
+                continue;
+            };
+            let vault_index = picker.vaults.len();
+            picker.vaults.push(vault.clone());
+            picker
+                .entries
+                .extend(entry.secrets.iter().map(|name| PickerEntry {
+                    vault_index,
+                    label: format!("{} / {name}", vault.0),
+                }));
+        }
+        picker.filter();
+        if let Some((uri, name)) = previous {
+            let index = picker.matches.iter().position(|&(entry, _)| {
+                let (vault, secret) = picker.target(entry);
+                vault.1 == uri && secret == name
+            });
+            picker.list_state.select(index);
+        }
+    }
+
     fn is_current(&self, request: &Request) -> bool {
         self.current_vault.as_ref() == Some(&request.vault)
     }
 
     fn owns_action(&self, request: &Request) -> bool {
-        self.is_current(request) && self.action == Some(request.id)
+        self.action.as_ref() == Some(request)
     }
 
     fn owns_list(&self, request: &Request) -> bool {
@@ -209,6 +261,7 @@ impl App {
                     Ok(discovery) => {
                         self.vaults = discovery.vaults;
                         apply_vault_search(self);
+                        self.reindex_picker();
                         if discovery.failed_subscriptions > 0 {
                             format!(
                                 "{} vault(s); {} subscription(s) failed (v to retry)",
@@ -254,6 +307,7 @@ impl App {
                             },
                         );
                         self.list_incomplete = false;
+                        self.reindex_picker();
                         self.message = Some(format!(
                             "Loaded {} secrets from {}",
                             self.secrets.len(),
@@ -270,7 +324,7 @@ impl App {
                 self.action = None;
                 self.message = Some(match result {
                     Ok(value) => match clipboard(value) {
-                        Ok(()) => format!("Secret '{name}' copied to clipboard"),
+                        Ok(()) => format!("Copied '{name}' from {}", request.vault.0),
                         Err(error) => error,
                     },
                     Err(error) => error,
@@ -309,6 +363,68 @@ pub enum EventEffect {
     Ignored,
     Changed,
     Reload(Vault),
+}
+
+impl Picker {
+    fn target(&self, entry: usize) -> (&Vault, &str) {
+        let entry = &self.entries[entry];
+        let vault = &self.vaults[entry.vault_index];
+        (vault, &entry.label[vault.0.len() + " / ".len()..])
+    }
+
+    pub fn selected(&self) -> Option<(&Vault, &str)> {
+        let &(entry, _) = self.matches.get(self.list_state.selected()?)?;
+        Some(self.target(entry))
+    }
+
+    fn filter(&mut self) {
+        let terms: Vec<_> = self.query.split_whitespace().collect();
+        let matcher = SkimMatcherV2::default();
+        self.matches.clear();
+        self.matches.extend(
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    terms
+                        .iter()
+                        .try_fold(0, |total, term| {
+                            matcher
+                                .fuzzy_match(&entry.label, term)
+                                .map(|score| total + score)
+                        })
+                        .map(|score| (index, score))
+                }),
+        );
+        self.matches
+            .sort_unstable_by(|&(a, a_score), &(b, b_score)| {
+                b_score
+                    .cmp(&a_score)
+                    .then_with(|| self.entries[a].label.cmp(&self.entries[b].label))
+                    .then_with(|| a.cmp(&b))
+            });
+        self.list_state
+            .select((!self.matches.is_empty()).then_some(0));
+    }
+
+    pub fn handle_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Down => move_selection(
+                &mut self.list_state,
+                self.matches.len(),
+                code == KeyCode::Down,
+            ),
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.filter();
+            }
+            KeyCode::Char(c) => {
+                self.query.push(c);
+                self.filter();
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn move_selection(state: &mut ListState, len: usize, down: bool) {
@@ -400,6 +516,7 @@ pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
         return None;
     }
     match app.modal.as_mut()? {
+        Modal::Picker(_) => {}
         Modal::Help => {
             if code == KeyCode::Char('?') {
                 app.modal = None;
@@ -559,10 +676,7 @@ mod tests {
             no_copy,
         );
         assert_eq!(clipboard, "new");
-        assert_eq!(
-            app.message.as_deref(),
-            Some("Secret 'second' copied to clipboard")
-        );
+        assert_eq!(app.message.as_deref(), Some("Copied 'second' from a"));
     }
 
     #[test]

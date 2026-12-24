@@ -123,14 +123,20 @@ akv
 | --- | --- |
 | `j` / `↓` | Move selection down |
 | `k` / `↑` | Move selection up |
-| `Enter` | Select vault / Copy secret value |
-| `/` | Enter search mode |
+| `Enter` | Open vault / Copy the latest secret value / Apply a filter while typing |
+| `/` | Edit the current filter |
+| `Esc` | Clear filter or close dialog |
+| `Ctrl+P` | Find a secret in the vaults you’ve opened this session |
 | `a` | Add new secret |
 | `e` | Edit selected secret |
 | `d` | Delete selected secret |
-| `r` | Refresh secrets |
-| `v` | Back to vault selection |
+| `r` | Refresh secret names |
+| `v` | Back to vault selection / Rediscover vaults from that screen |
+| `F2` | Reveal or hide the value while adding or editing |
+| `?` | Show keyboard shortcuts |
 | `q` | Quit application |
+
+To copy from a vault you’ve already opened, press `Ctrl+P`, type terms such as `prod db`, and select the `vault / secret` pair. Enter fetches and copies its current value without displaying it. The picker searches names from completed lists only; it doesn’t list unopened vaults or read values as you type. If the read fails, your clipboard is unchanged.
 
 ## Configuration
 
