@@ -14,6 +14,7 @@ pub struct Request {
 }
 
 pub enum Modal {
+    Help,
     Add {
         vault: Vault,
         name: String,

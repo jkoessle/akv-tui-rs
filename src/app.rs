@@ -13,7 +13,6 @@ pub struct App {
     pub current_vault: Option<(String, String)>, // (name, uri)
     pub secrets: Vec<String>,
     pub displayed_secrets: Vec<String>,
-    pub selected: usize,
     pub list_state: ListState,
     pub message: Option<String>,
     pub modal: Option<Modal>,
@@ -42,15 +41,12 @@ struct ListLoad {
 
 impl App {
     pub fn new() -> Self {
-        let mut list_state = ListState::default();
-        list_state.select(Some(0));
         Self {
             screen: AppScreen::VaultSelection,
             current_vault: None,
             secrets: Vec::new(),
             displayed_secrets: Vec::new(),
-            selected: 0,
-            list_state,
+            list_state: ListState::default(),
             message: None,
             modal: None,
             search_mode: false,
@@ -73,7 +69,10 @@ impl App {
     }
 
     pub fn selected_name(&self) -> Option<String> {
-        self.displayed_secrets.get(self.selected).cloned()
+        self.list_state
+            .selected()
+            .and_then(|index| self.displayed_secrets.get(index))
+            .cloned()
     }
 
     fn request_id(&mut self) -> u64 {
@@ -300,20 +299,36 @@ impl App {
                     Err(error) => self.message = Some(error),
                 }
             }
-            _ => {}
+            _ => return EventEffect::Ignored,
         }
-        EventEffect::None
+        EventEffect::Changed
     }
 }
 
 pub enum EventEffect {
-    None,
+    Ignored,
+    Changed,
     Reload(Vault),
+}
+
+pub fn move_selection(state: &mut ListState, len: usize, down: bool) {
+    if len == 0 {
+        return;
+    }
+    let next = match state.selected() {
+        Some(index) if down => (index + 1).min(len - 1),
+        Some(index) => index.saturating_sub(1),
+        None => 0,
+    };
+    state.select(Some(next));
 }
 
 /// Apply fuzzy search to produce displayed_secrets
 pub fn apply_search(app: &mut App) {
-    let previous = app.displayed_secrets.get(app.selected);
+    let previous = app
+        .list_state
+        .selected()
+        .and_then(|index| app.displayed_secrets.get(index));
     let shown = if app.search_query.is_empty() {
         app.secrets.clone()
     } else {
@@ -334,7 +349,6 @@ pub fn apply_search(app: &mut App) {
         .and_then(|name| shown.iter().position(|row| row == name))
         .or_else(|| (!shown.is_empty()).then_some(0));
     app.displayed_secrets = shown;
-    app.selected = selected.unwrap_or(0);
     app.list_state.select(selected);
 }
 
@@ -386,6 +400,11 @@ pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
         return None;
     }
     match app.modal.as_mut()? {
+        Modal::Help => {
+            if code == KeyCode::Char('?') {
+                app.modal = None;
+            }
+        }
         Modal::Add {
             name,
             value,
@@ -580,7 +599,6 @@ mod tests {
             ),
             no_copy,
         );
-        app.selected = 5;
         app.list_state.select(Some(5));
         app.apply_event(
             AppEvent::ListBatch(request.clone(), vec!["earlier".into()]),

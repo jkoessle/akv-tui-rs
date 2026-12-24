@@ -2,18 +2,22 @@ use std::env;
 use std::error::Error;
 use std::fs::OpenOptions;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use azure_core::credentials::TokenCredential;
 use azure_identity::DeveloperToolsCredential;
 use azure_security_keyvault_secrets::{SecretClient, models::SetSecretParameters};
 use clipboard::{ClipboardContext, ClipboardProvider};
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent};
-use crossterm::{
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen},
+use crossterm::event::{
+    Event as CEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
-use ratatui::{Terminal, backend::CrosstermBackend};
+use crossterm::{
+    cursor::Show,
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use futures::StreamExt;
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, Registry, fmt, prelude::*};
@@ -23,7 +27,9 @@ mod azure;
 mod model;
 mod ui;
 
-use app::{App, EventEffect, Write, apply_search, apply_vault_search, handle_modal_key};
+use app::{
+    App, EventEffect, Write, apply_search, apply_vault_search, handle_modal_key, move_selection,
+};
 use model::{AddInputMode, AppEvent, AppScreen, Modal, Vault};
 
 #[derive(Clone)]
@@ -149,90 +155,117 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut app = App::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let service = Service {
         credential: DeveloperToolsCredential::new(None)?,
         tx,
     };
     service.discover(&mut app);
 
+    enable_raw_mode()?;
+    let result = run_terminal(&mut app, &service, rx).await;
+    let leave_screen = execute!(std::io::stdout(), LeaveAlternateScreen, Show);
+    let restore_input = disable_raw_mode();
+    result.and(leave_screen).and(restore_input)?;
+    Ok(())
+}
+
+async fn run_terminal(
+    app: &mut App,
+    service: &Service,
+    mut rx: mpsc::UnboundedReceiver<AppEvent>,
+) -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    crossterm::terminal::enable_raw_mode()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-    let mut last_tick = Instant::now();
+    let mut input = EventStream::new();
+    let mut spinner = tokio::time::interval(Duration::from_millis(80));
+    spinner.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if last_tick.elapsed() >= Duration::from_millis(50) {
-            if app.loading() {
-                app.throbber_state.calc_next();
-            }
-            terminal.draw(|frame| ui::draw_ui(frame, &mut app)).ok();
-            last_tick = Instant::now();
-        }
-        while let Ok(event) = rx.try_recv() {
-            match app.apply_event(event, copy_to_clipboard) {
-                EventEffect::None => {}
-                EventEffect::Reload(vault) => service.list(&mut app, vault),
-            }
-        }
-        if event::poll(Duration::from_millis(20))? {
-            if let CEvent::Key(KeyEvent { code, .. }) = event::read()? {
-                if !handle_key(&mut app, &service, code) {
+        let area = terminal.draw(|frame| ui::draw_ui(frame, app))?.area;
+        loop {
+            tokio::select! {
+                input = input.next() => match input.transpose()? {
+                    Some(CEvent::Key(key)) if key.kind != KeyEventKind::Release => {
+                        if !handle_key(app, service, key, area) {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    Some(CEvent::Resize(..)) => break,
+                    Some(_) => {}
+                    None => return Ok(()),
+                },
+                event = rx.recv() => {
+                    let Some(event) = event else { return Ok(()) };
+                    let mut redraw = apply_service_event(app, service, event);
+                    while let Ok(event) = rx.try_recv() {
+                        redraw |= apply_service_event(app, service, event);
+                    }
+                    if redraw {
+                        break;
+                    }
+                }
+                _ = spinner.tick(), if app.loading() => {
+                    app.throbber_state.calc_next();
                     break;
                 }
             }
         }
     }
-    crossterm::terminal::disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
 }
 
-fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
-    if app.modal.is_some() {
-        if let Some(write) = handle_modal_key(app, code) {
+fn apply_service_event(app: &mut App, service: &Service, event: AppEvent) -> bool {
+    match app.apply_event(event, copy_to_clipboard) {
+        EventEffect::Ignored => false,
+        EventEffect::Changed => true,
+        EventEffect::Reload(vault) => {
+            service.list(app, vault);
+            true
+        }
+    }
+}
+
+fn handle_key(app: &mut App, service: &Service, key: KeyEvent, area: Rect) -> bool {
+    if key.kind == KeyEventKind::Release
+        || key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return true;
+    }
+    let code = key.code;
+    if let Some(modal) = &app.modal {
+        let can_use_modal = code == KeyCode::Esc || ui::modal_area(area, modal).is_some();
+        if can_use_modal && let Some(write) = handle_modal_key(app, code) {
             service.write(app, write);
         }
         return true;
     }
-    if app.search_mode {
-        if update_search(&mut app.search_mode, &mut app.search_query, code) {
-            apply_search(app);
-        }
+    if handle_filter(app, code) {
         return true;
     }
-    if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
-        return false;
-    }
-    if app.vault_search_mode && app.screen == AppScreen::VaultSelection {
-        if update_search(
-            &mut app.vault_search_mode,
-            &mut app.vault_search_query,
-            code,
-        ) {
-            apply_vault_search(app);
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => return false,
+        KeyCode::Char('?') => {
+            app.open_modal(Modal::Help);
+            return true;
         }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_current_selection(app, true);
+            return true;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_current_selection(app, false);
+            return true;
+        }
+        _ => {}
+    }
+    if !ui::fits(area) {
         return true;
     }
     match app.screen {
         AppScreen::VaultSelection => match code {
-            KeyCode::Char('/') => {
-                app.vault_search_mode = true;
-                app.vault_search_query.clear();
-                apply_vault_search(app);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(index) = app.vault_list_state.selected() {
-                    app.vault_list_state
-                        .select(Some((index + 1).min(app.displayed_vaults.len() - 1)));
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(index) = app.vault_list_state.selected() {
-                    app.vault_list_state.select(Some(index.saturating_sub(1)));
-                }
-            }
             KeyCode::Enter => {
                 if let Some(vault) = app
                     .vault_list_state
@@ -249,18 +282,6 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
             _ => {}
         },
         AppScreen::Secrets => match code {
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !app.displayed_secrets.is_empty() {
-                    app.selected = (app.selected + 1).min(app.displayed_secrets.len() - 1);
-                    app.list_state.select(Some(app.selected));
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if !app.displayed_secrets.is_empty() {
-                    app.selected = app.selected.saturating_sub(1);
-                    app.list_state.select(Some(app.selected));
-                }
-            }
             KeyCode::Char('v') => app.leave_vault(),
             KeyCode::Char('r') => {
                 if let Some(vault) = app.current_vault.clone() {
@@ -285,10 +306,6 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
                     app.open_modal(Modal::ConfirmDelete { vault, name });
                 }
             }
-            KeyCode::Char('/') => {
-                app.search_mode = true;
-                app.search_query.clear();
-            }
             KeyCode::Char('e') | KeyCode::Enter if app.has_complete_list() => {
                 if let (Some(vault), Some(name)) = (app.current_vault.clone(), app.selected_name())
                 {
@@ -301,33 +318,63 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
     true
 }
 
-fn update_search(active: &mut bool, query: &mut String, code: KeyCode) -> bool {
+fn move_current_selection(app: &mut App, down: bool) {
+    match app.screen {
+        AppScreen::VaultSelection => {
+            move_selection(&mut app.vault_list_state, app.displayed_vaults.len(), down)
+        }
+        AppScreen::Secrets => {
+            move_selection(&mut app.list_state, app.displayed_secrets.len(), down)
+        }
+    }
+}
+
+fn handle_filter(app: &mut App, code: KeyCode) -> bool {
+    let (editing, query, filter) = match app.screen {
+        AppScreen::VaultSelection => (
+            &mut app.vault_search_mode,
+            &mut app.vault_search_query,
+            apply_vault_search as fn(&mut App),
+        ),
+        AppScreen::Secrets => (
+            &mut app.search_mode,
+            &mut app.search_query,
+            apply_search as fn(&mut App),
+        ),
+    };
     match code {
-        KeyCode::Enter => {
-            *active = false;
-            false
-        }
-        KeyCode::Esc => {
-            *active = false;
+        KeyCode::Char('/') if !*editing => *editing = true,
+        KeyCode::Esc if *editing || !query.is_empty() => {
+            *editing = false;
             query.clear();
-            true
+            filter(app);
         }
+        _ if !*editing => return false,
+        KeyCode::Enter => *editing = false,
+        KeyCode::Down | KeyCode::Up => move_current_selection(app, code == KeyCode::Down),
         KeyCode::Backspace => {
             query.pop();
-            true
+            filter(app);
         }
         KeyCode::Char(c) => {
             query.push(c);
-            true
+            filter(app);
         }
-        _ => false,
+        _ => {}
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use azure_core::credentials::{AccessToken, TokenRequestOptions};
+
+    const VIEW: Rect = Rect::new(0, 0, 80, 24);
+
+    fn press(app: &mut App, service: &Service, code: KeyCode) -> bool {
+        handle_key(app, service, KeyEvent::new(code, KeyModifiers::NONE), VIEW)
+    }
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -390,7 +437,7 @@ mod tests {
                     .expect(1)
                     .mount_as_scoped(&server)
                     .await;
-                handle_key(&mut app, &service, KeyCode::Char('r'));
+                press(&mut app, &service, KeyCode::Char('r'));
                 finish_list(&mut app, &mut rx).await;
             }
             let should_copy = code == 200 && body.get("value").is_some();
@@ -400,7 +447,7 @@ mod tests {
                 .expect(1)
                 .mount_as_scoped(&server)
                 .await;
-            handle_key(&mut app, &service, KeyCode::Enter);
+            press(&mut app, &service, KeyCode::Enter);
             app.apply_event(rx.recv().await.unwrap(), |value| {
                 assert!(should_copy, "failed read wrote clipboard");
                 clipboard = value;
@@ -409,6 +456,87 @@ mod tests {
             assert_eq!(clipboard, expected);
             assert!(!app.message.as_deref().unwrap().contains("fixture-payload"));
         }
+    }
+
+    #[test]
+    fn both_lists_keep_the_filter_visible_and_escape_clears_before_quitting() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let service = Service {
+            credential: Arc::new(FixtureCredential),
+            tx,
+        };
+        let mut app = App::new();
+        app.vaults = vec![
+            ("plain".into(), "https://plain.example".into()),
+            ("qa-a".into(), "https://qa-a.example".into()),
+            ("qa-b".into(), "https://qa-b.example".into()),
+        ];
+        apply_vault_search(&mut app);
+        for code in [
+            KeyCode::Char('/'),
+            KeyCode::Char('q'),
+            KeyCode::Char('a'),
+            KeyCode::Down,
+            KeyCode::Enter,
+        ] {
+            assert!(press(&mut app, &service, code));
+        }
+        assert_eq!(app.screen, AppScreen::VaultSelection);
+        assert_eq!(app.vault_search_query, "qa");
+        assert_eq!(
+            app.displayed_vaults[app.vault_list_state.selected().unwrap()].0,
+            "qa-b"
+        );
+        assert!(!app.vault_search_mode);
+        assert!(press(&mut app, &service, KeyCode::Esc));
+        assert_eq!(app.displayed_vaults.len(), 3);
+
+        app.enter_vault(("qa-a".into(), "https://qa-a.example".into()));
+        app.secrets = vec!["plain".into(), "qa-key".into()];
+        apply_search(&mut app);
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(handle_key(&mut app, &service, release, VIEW));
+        for code in [
+            KeyCode::Char('/'),
+            KeyCode::Char('q'),
+            KeyCode::Enter,
+            KeyCode::Char('/'),
+        ] {
+            assert!(press(&mut app, &service, code));
+        }
+        assert!(app.search_mode);
+        assert_eq!(app.search_query, "q");
+        assert_eq!(app.displayed_secrets, ["qa-key"]);
+        assert!(press(&mut app, &service, KeyCode::Esc));
+        assert_eq!(app.displayed_secrets, ["plain", "qa-key"]);
+        assert!(!press(&mut app, &service, KeyCode::Esc));
+    }
+
+    #[test]
+    fn resize_blocks_blind_delete_but_escape_still_cancels() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let service = Service {
+            credential: Arc::new(FixtureCredential),
+            tx,
+        };
+        let mut app = App::new();
+        let vault = ("qa".into(), "https://qa.example".into());
+        app.enter_vault(vault.clone());
+        app.open_modal(Modal::ConfirmDelete {
+            vault,
+            name: "key".into(),
+        });
+        let tiny = Rect::new(0, 0, 40, 8);
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(handle_key(&mut app, &service, yes, tiny));
+        assert!(matches!(app.modal, Some(Modal::ConfirmDelete { .. })));
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(handle_key(&mut app, &service, escape, tiny));
+        assert!(app.modal.is_none());
     }
 
     async fn finish_list(app: &mut App, rx: &mut mpsc::UnboundedReceiver<AppEvent>) {
@@ -472,13 +600,13 @@ mod tests {
                 .contains("1 subscription(s) failed")
         );
         app.vault_list_state.select(Some(1));
-        handle_key(&mut app, &service, KeyCode::Enter);
+        press(&mut app, &service, KeyCode::Enter);
         finish_list(&mut app, &mut rx).await;
         assert_eq!(app.selected_name().as_deref(), Some("key-00"));
         assert!(!app.has_complete_list());
-        handle_key(&mut app, &service, KeyCode::Char('d'));
+        press(&mut app, &service, KeyCode::Char('d'));
         assert!(app.modal.is_none());
-        handle_key(&mut app, &service, KeyCode::Char('v'));
+        press(&mut app, &service, KeyCode::Char('v'));
         assert_eq!(app.vault_list_state.selected(), Some(1));
         assert!(
             app.message
