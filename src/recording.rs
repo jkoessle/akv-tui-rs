@@ -102,7 +102,8 @@ pub fn record_demo() {
         let buffer = terminal.backend().buffer();
         // Store styled runs, not trimmed text: selection backgrounds and columns matter.
         let mut runs = Vec::new();
-        for (y, row) in buffer.content.chunks_exact(130).enumerate() {
+        let width = usize::from(buffer.area.width);
+        for (y, row) in buffer.content.chunks_exact(width).enumerate() {
             let mut x = 0;
             for run in row.chunk_by(|a, b| a.style() == b.style()) {
                 let cell = &run[0];

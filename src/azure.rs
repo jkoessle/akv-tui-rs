@@ -444,9 +444,11 @@ fn send_properties(
     batch: Vec<(String, Metadata)>,
 ) -> Result<(), String> {
     let names = batch.iter().map(|(name, _)| name.clone()).collect();
+    let cancelled = |_| "Secret listing cancelled.".to_owned();
     tx.send(AppEvent::Metadata(request.clone(), batch))
-        .and_then(|_| tx.send(AppEvent::ListBatch(request.clone(), names)))
-        .map_err(|_| "Secret listing cancelled.".into())
+        .map_err(cancelled)?;
+    tx.send(AppEvent::ListBatch(request.clone(), names))
+        .map_err(cancelled)
 }
 
 pub async fn list_secrets(
