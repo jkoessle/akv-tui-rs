@@ -13,40 +13,9 @@ use crate::model::{AddInputMode, AppScreen, Modal};
 /// Draw router
 pub fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
     match app.screen {
-        AppScreen::Welcome => draw_welcome_screen(f),
         AppScreen::VaultSelection => draw_vault_selection_screen(f, app),
         AppScreen::Secrets => draw_secrets_screen(f, app),
     }
-}
-
-/// Welcome ASCII art screen (centered)
-fn draw_welcome_screen(f: &mut Frame<'_>) {
-    let area = f.area();
-    let art = r#"
-     e      888  /   Y88b      / 
-    d8b     888 /     Y88b    /  
-   /Y88b    888/\      Y88b  /   
-  /  Y88b   888  \      Y888/    
- /____Y88b  888   \      Y8/     
-/      Y88b 888    \      Y      
-                                  "#;
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title("Azure KeyVault TUI")
-        .title_alignment(Alignment::Center);
-
-    let paragraph = Paragraph::new(art)
-        .alignment(Alignment::Center)
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(block);
-
-    // Draw centered box (use most of the screen)
-    f.render_widget(paragraph, area);
 }
 
 fn draw_vault_selection_screen(f: &mut Frame<'_>, app: &mut App) {
@@ -87,7 +56,7 @@ fn draw_vault_selection_screen(f: &mut Frame<'_>, app: &mut App) {
     );
     f.render_stateful_widget(list, inner, &mut app.vault_list_state);
 
-    if app.loading {
+    if app.loading() {
         let throbber = Throbber::default()
             .label(" Discovering vaults...")
             .style(Style::default().fg(Color::Yellow))
@@ -177,7 +146,11 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
         list_state.select(Some(app.selected));
     }
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title("Secrets"))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(app.list_label()),
+        )
         .highlight_style(
             Style::default()
                 .fg(Color::Yellow)
@@ -192,7 +165,7 @@ fn draw_secrets_screen(f: &mut Frame<'_>, app: &mut App) {
         .block(Block::default().borders(Borders::ALL).title("Message"));
     f.render_widget(footer, chunks[2]);
 
-    if app.loading {
+    if app.loading() {
         let throbber = Throbber::default()
             .label(" Processing...")
             .style(Style::default().fg(Color::Yellow))

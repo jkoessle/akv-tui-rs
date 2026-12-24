@@ -14,7 +14,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, Registry, fmt, prelude::*};
 
@@ -35,33 +35,21 @@ struct Service {
 impl Service {
     fn discover(&self, app: &mut App) {
         let id = app.begin_discovery();
-        app.loading = true;
-        app.message = Some("Discovering vaults...".into());
         let service = self.clone();
         tokio::spawn(async move {
-            let result = azure::get_token_then_discover(service.credential)
+            let result = azure::discover(service.credential.as_ref())
                 .await
-                .map(|(_, vaults)| vaults)
                 .map_err(|error| format!("Vault discovery failed: {error}"));
             let _ = service.tx.send(AppEvent::Discovery(id, result));
         });
     }
 
-    fn list(&self, app: &mut App, vault: Vault, incremental: bool, limit: Option<Arc<Semaphore>>) {
+    fn list(&self, app: &mut App, vault: Vault) {
         let request = app.begin_list(vault);
         let service = self.clone();
         tokio::spawn(async move {
-            let _permit = match limit {
-                Some(limit) => Some(
-                    limit
-                        .acquire_owned()
-                        .await
-                        .expect("preload semaphore is open"),
-                ),
-                None => None,
-            };
             let result = match SecretClient::new(&request.vault.1, service.credential, None) {
-                Ok(client) => azure::list_secrets(client, &service.tx, &request, incremental)
+                Ok(client) => azure::list_secrets(client, &service.tx, &request)
                     .await
                     .map_err(|error| format!("Failed to list secrets: {error}")),
                 Err(error) => Err(format!("Failed to open vault: {error}")),
@@ -72,7 +60,6 @@ impl Service {
 
     fn read(&self, app: &mut App, vault: Vault, name: String, edit: bool) {
         let request = app.begin_action(vault);
-        app.loading = true;
         app.message = Some(
             if edit {
                 "Fetching secret for edit..."
@@ -104,9 +91,8 @@ impl Service {
             Write::Set { vault, name, value } => (vault, name, Some(value)),
             Write::Delete { vault, name } => (vault, name, None),
         };
-        app.vault_secret_cache.remove(&vault.1);
+        app.invalidate_list(&vault);
         let request = app.begin_action(vault);
-        app.loading = true;
         app.message = Some(
             if value.is_some() {
                 "Saving secret..."
@@ -168,7 +154,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         credential: DeveloperToolsCredential::new(None)?,
         tx,
     };
-    let preload_limit = Arc::new(Semaphore::new(4));
     service.discover(&mut app);
 
     let mut stdout = std::io::stdout();
@@ -178,28 +163,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut last_tick = Instant::now();
     loop {
         if last_tick.elapsed() >= Duration::from_millis(50) {
-            if app.loading {
+            if app.loading() {
                 app.throbber_state.calc_next();
             }
             terminal.draw(|frame| ui::draw_ui(frame, &mut app)).ok();
             last_tick = Instant::now();
         }
-        if app.screen == AppScreen::Welcome
-            && app.welcome_shown_at.elapsed() >= Duration::from_millis(1500)
-        {
-            app.screen = AppScreen::VaultSelection;
-        }
         while let Ok(event) = rx.try_recv() {
             match app.apply_event(event, copy_to_clipboard) {
                 EventEffect::None => {}
-                EventEffect::Reload(vault) => service.list(&mut app, vault, false, None),
-                EventEffect::Preload => {
-                    for vault in app.vaults.clone() {
-                        if app.current_vault.as_ref() != Some(&vault) && !app.list_pending(&vault) {
-                            service.list(&mut app, vault, false, Some(preload_limit.clone()));
-                        }
-                    }
-                }
+                EventEffect::Reload(vault) => service.list(&mut app, vault),
             }
         }
         if event::poll(Duration::from_millis(20))? {
@@ -217,10 +190,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
-    if app.screen == AppScreen::Welcome {
-        app.screen = AppScreen::VaultSelection;
-        return true;
-    }
     if app.modal.is_some() {
         if let Some(write) = handle_modal_key(app, code) {
             service.write(app, write);
@@ -247,7 +216,6 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
         return true;
     }
     match app.screen {
-        AppScreen::Welcome => unreachable!(),
         AppScreen::VaultSelection => match code {
             KeyCode::Char('/') => {
                 app.vault_search_mode = true;
@@ -272,19 +240,8 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
                     .and_then(|index| app.displayed_vaults.get(index))
                     .cloned()
                 {
-                    app.enter_vault(vault.clone());
-                    if let Some(cached) = app.vault_secret_cache.get(&vault.1) {
-                        let age = cached.refreshed_at.elapsed();
-                        app.secrets.clone_from(&cached.secrets);
-                        apply_search(app);
-                        app.message = Some(format!("Using cached secrets for '{}'", vault.0));
-                        if age > Duration::from_secs(30 * 60) {
-                            service.list(app, vault, false, None);
-                        }
-                    } else {
-                        app.loading = true;
-                        app.message = Some("Loading secrets...".into());
-                        service.list(app, vault, true, None);
+                    if app.enter_vault(vault.clone()) {
+                        service.list(app, vault);
                     }
                 }
             }
@@ -304,18 +261,14 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
                     app.list_state.select(Some(app.selected));
                 }
             }
-            KeyCode::Char('v') => {
-                app.leave_vault();
-                service.discover(app);
-            }
+            KeyCode::Char('v') => app.leave_vault(),
             KeyCode::Char('r') => {
                 if let Some(vault) = app.current_vault.clone() {
-                    app.loading = true;
                     app.message = Some("Refreshing secrets...".into());
-                    service.list(app, vault, true, None);
+                    service.list(app, vault);
                 }
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('a') if app.has_complete_list() => {
                 if let Some(vault) = app.current_vault.clone() {
                     app.open_modal(Modal::Add {
                         vault,
@@ -326,7 +279,7 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
                     });
                 }
             }
-            KeyCode::Char('d') => {
+            KeyCode::Char('d') if app.has_complete_list() => {
                 if let (Some(vault), Some(name)) = (app.current_vault.clone(), app.selected_name())
                 {
                     app.open_modal(Modal::ConfirmDelete { vault, name });
@@ -336,7 +289,7 @@ fn handle_key(app: &mut App, service: &Service, code: KeyCode) -> bool {
                 app.search_mode = true;
                 app.search_query.clear();
             }
-            KeyCode::Char('e') | KeyCode::Enter => {
+            KeyCode::Char('e') | KeyCode::Enter if app.has_complete_list() => {
                 if let (Some(vault), Some(name)) = (app.current_vault.clone(), app.selected_name())
                 {
                     service.read(app, vault, name, code == KeyCode::Char('e'));
@@ -406,9 +359,16 @@ mod tests {
             tx,
         };
         let mut app = App::new();
-        app.enter_vault(("test-vault".into(), server.uri()));
-        app.secrets = vec!["key".into()];
-        apply_search(&mut app);
+        let vault = ("test-vault".into(), server.uri());
+        app.enter_vault(vault.clone());
+        let initial = app.begin_list(vault);
+        app.apply_event(
+            AppEvent::ListBatch(initial.clone(), vec!["key".into()]),
+            |_| panic!("list wrote clipboard"),
+        );
+        app.apply_event(AppEvent::ListFinished(initial, Ok(())), |_| {
+            panic!("list wrote clipboard")
+        });
         let mut clipboard = String::new();
         for (code, body, expected) in [
             (200, serde_json::json!({"value": "v1"}), "v1"),
@@ -431,7 +391,7 @@ mod tests {
                     .mount_as_scoped(&server)
                     .await;
                 handle_key(&mut app, &service, KeyCode::Char('r'));
-                app.apply_event(rx.recv().await.unwrap(), |_| panic!("list wrote clipboard"));
+                finish_list(&mut app, &mut rx).await;
             }
             let should_copy = code == 200 && body.get("value").is_some();
             let _get = Mock::given(method("GET"))
@@ -449,5 +409,84 @@ mod tests {
             assert_eq!(clipboard, expected);
             assert!(!app.message.as_deref().unwrap().contains("fixture-payload"));
         }
+    }
+
+    async fn finish_list(app: &mut App, rx: &mut mpsc::UnboundedReceiver<AppEvent>) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let finished = matches!(event, AppEvent::ListFinished(..));
+            app.apply_event(event, |_| panic!("list wrote clipboard"));
+            if finished {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_page_failure_keeps_rows_inactive_and_back_is_local() {
+        let server = MockServer::start().await;
+        let names = (0..20)
+            .map(|i| serde_json::json!({"id": format!("{}/secrets/key-{i:02}", server.uri())}))
+            .collect::<Vec<_>>();
+        let _first = Mock::given(method("GET"))
+            .and(path("/secrets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": names, "nextLink": format!("{}/next-page", server.uri())
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let _failure = Mock::given(method("GET"))
+            .and(path("/next-page"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let service = Service {
+            credential: Arc::new(FixtureCredential),
+            tx,
+        };
+        let mut app = App::new();
+        let id = app.begin_discovery();
+        app.apply_event(
+            AppEvent::Discovery(
+                id,
+                Ok(model::Discovery {
+                    vaults: vec![
+                        ("test-vault".into(), server.uri()),
+                        ("another-vault".into(), server.uri()),
+                    ],
+                    failed_subscriptions: 1,
+                }),
+            ),
+            |_| panic!("discovery wrote clipboard"),
+        );
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .contains("1 subscription(s) failed")
+        );
+        app.vault_list_state.select(Some(1));
+        handle_key(&mut app, &service, KeyCode::Enter);
+        finish_list(&mut app, &mut rx).await;
+        assert_eq!(app.selected_name().as_deref(), Some("key-00"));
+        assert!(!app.has_complete_list());
+        handle_key(&mut app, &service, KeyCode::Char('d'));
+        assert!(app.modal.is_none());
+        handle_key(&mut app, &service, KeyCode::Char('v'));
+        assert_eq!(app.vault_list_state.selected(), Some(1));
+        assert!(
+            app.message
+                .as_deref()
+                .unwrap()
+                .contains("1 subscription(s) failed")
+        );
+        assert!(!app.loading(), "going back started a discovery request");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }

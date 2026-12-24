@@ -2,6 +2,11 @@ use std::time::Instant;
 
 pub type Vault = (String, String); // name, URI
 
+pub struct Discovery {
+    pub vaults: Vec<Vault>,
+    pub failed_subscriptions: usize,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub id: u64,
@@ -36,15 +41,14 @@ pub enum AddInputMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
-    Welcome,
     VaultSelection,
     Secrets,
 }
 
 pub enum AppEvent {
-    Discovery(u64, Result<Vec<Vault>, String>),
+    Discovery(u64, Result<Discovery, String>),
     ListBatch(Request, Vec<String>),
-    ListFinished(Request, Result<Vec<String>, String>),
+    ListFinished(Request, Result<(), String>),
     Copied(Request, String, Result<String, String>),
     Edited(Request, String, Result<String, String>),
     Written(Request, String, Result<(), String>),
@@ -54,4 +58,5 @@ pub enum AppEvent {
 pub struct VaultCacheEntry {
     pub secrets: Vec<String>,
     pub refreshed_at: Instant,
+    pub stale: bool,
 }

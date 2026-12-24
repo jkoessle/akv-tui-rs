@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::model::{AddInputMode, AppEvent, AppScreen, Modal, Request, Vault, VaultCacheEntry};
 use crossterm::event::KeyCode;
@@ -20,7 +20,6 @@ pub struct App {
     pub search_mode: bool,
     pub search_query: String,
     pub throbber_state: ThrobberState,
-    pub loading: bool,
     pub vaults: Vec<(String, String)>,
 
     pub displayed_vaults: Vec<(String, String)>,
@@ -29,10 +28,16 @@ pub struct App {
     pub vault_search_query: String,
     next_request: u64,
     discovery: Option<u64>,
-    lists: HashMap<String, u64>,
+    discovery_message: String,
+    list: Option<ListLoad>,
+    list_incomplete: bool,
     action: Option<u64>,
-    pub vault_secret_cache: HashMap<String, VaultCacheEntry>, // in-memory per-vault cache
-    pub welcome_shown_at: Instant,
+    vault_secret_cache: HashMap<String, VaultCacheEntry>,
+}
+
+struct ListLoad {
+    id: u64,
+    replacement: Option<Vec<String>>,
 }
 
 impl App {
@@ -40,7 +45,7 @@ impl App {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         Self {
-            screen: AppScreen::Welcome,
+            screen: AppScreen::VaultSelection,
             current_vault: None,
             secrets: Vec::new(),
             displayed_secrets: Vec::new(),
@@ -51,7 +56,6 @@ impl App {
             search_mode: false,
             search_query: String::new(),
             throbber_state: ThrobberState::default(),
-            loading: false,
             vaults: Vec::new(),
 
             displayed_vaults: Vec::new(),
@@ -60,10 +64,11 @@ impl App {
             vault_search_query: String::new(),
             next_request: 0,
             discovery: None,
-            lists: HashMap::new(),
+            discovery_message: String::new(),
+            list: None,
+            list_incomplete: false,
             action: None,
             vault_secret_cache: HashMap::new(),
-            welcome_shown_at: Instant::now(),
         }
     }
 
@@ -79,38 +84,95 @@ impl App {
     pub fn begin_discovery(&mut self) -> u64 {
         let id = self.request_id();
         self.discovery = Some(id);
+        self.discovery_message = "Discovering vaults...".into();
+        self.message = Some(self.discovery_message.clone());
         id
     }
 
     fn clear_vault(&mut self) {
-        if let Some((_, uri)) = self.current_vault.take() {
-            self.lists.remove(&uri);
-        }
+        self.current_vault = None;
+        self.list = None;
+        self.list_incomplete = false;
         self.action = None;
         self.modal = None;
         self.secrets.clear();
         self.search_query.clear();
         self.search_mode = false;
         apply_search(self);
-        self.loading = false;
     }
 
     pub fn leave_vault(&mut self) {
         self.clear_vault();
         self.screen = AppScreen::VaultSelection;
+        self.message = Some(self.discovery_message.clone());
     }
 
-    pub fn enter_vault(&mut self, vault: Vault) {
+    // Returns whether the vault needs a load or background refresh.
+    pub fn enter_vault(&mut self, vault: Vault) -> bool {
         self.clear_vault();
-        self.lists.remove(&vault.1);
-        self.current_vault = Some(vault);
         self.screen = AppScreen::Secrets;
+        let refresh = if let Some(entry) = self.vault_secret_cache.get(&vault.1) {
+            self.secrets.clone_from(&entry.secrets);
+            let expired = entry.refreshed_at.elapsed() >= Duration::from_secs(30 * 60);
+            self.list_incomplete = expired || entry.stale;
+            self.message = Some(format!("Using cached names from '{}'", vault.0));
+            self.list_incomplete
+        } else {
+            self.message = Some("Loading secrets...".into());
+            true
+        };
+        self.current_vault = Some(vault);
+        apply_search(self);
+        refresh
+    }
+
+    pub fn has_complete_list(&self) -> bool {
+        self.current_vault
+            .as_ref()
+            .is_some_and(|vault| self.vault_secret_cache.contains_key(&vault.1))
+    }
+
+    pub fn list_label(&self) -> &'static str {
+        match (
+            self.list.is_some(),
+            self.has_complete_list(),
+            self.list_incomplete,
+        ) {
+            (true, false, _) => "Secrets — loading (not actionable)",
+            (true, true, true) => "Secrets — refreshing stale names",
+            (true, true, false) => "Secrets — refreshing",
+            (false, true, true) => "Secrets — stale (r to retry)",
+            (false, false, true) => "Secrets — incomplete (r to retry)",
+            _ => "Secrets",
+        }
+    }
+
+    pub fn loading(&self) -> bool {
+        match self.screen {
+            AppScreen::VaultSelection => self.discovery.is_some(),
+            AppScreen::Secrets => self.list.is_some() || self.action.is_some(),
+        }
     }
 
     pub fn begin_list(&mut self, vault: Vault) -> Request {
         let id = self.request_id();
-        self.lists.insert(vault.1.clone(), id);
+        let replacement = if self.has_complete_list() {
+            Some(Vec::new())
+        } else {
+            self.secrets.clear();
+            apply_search(self);
+            None
+        };
+        self.list = Some(ListLoad { id, replacement });
         Request { id, vault }
+    }
+
+    pub fn invalidate_list(&mut self, vault: &Vault) {
+        self.list = None;
+        self.list_incomplete = true;
+        if let Some(entry) = self.vault_secret_cache.get_mut(&vault.1) {
+            entry.stale = true;
+        }
     }
 
     pub fn begin_action(&mut self, vault: Vault) -> Request {
@@ -121,7 +183,6 @@ impl App {
 
     pub fn open_modal(&mut self, modal: Modal) {
         self.action = None;
-        self.loading = false;
         self.modal = Some(modal);
     }
 
@@ -134,28 +195,7 @@ impl App {
     }
 
     fn owns_list(&self, request: &Request) -> bool {
-        self.lists.get(&request.vault.1) == Some(&request.id)
-    }
-
-    fn install_names(&mut self, request: &Request, mut names: Vec<String>) {
-        names.sort_unstable();
-        if self.is_current(request) {
-            self.secrets.clone_from(&names);
-            apply_search(self);
-            self.loading = false;
-            self.message = Some(format!(
-                "Loaded {} secrets (from {})",
-                names.len(),
-                request.vault.0
-            ));
-        }
-        self.vault_secret_cache.insert(
-            request.vault.1.clone(),
-            VaultCacheEntry {
-                secrets: names,
-                refreshed_at: Instant::now(),
-            },
-        );
+        self.is_current(request) && self.list.as_ref().is_some_and(|list| list.id == request.id)
     }
 
     pub fn apply_event(
@@ -166,47 +206,69 @@ impl App {
         match event {
             AppEvent::Discovery(id, result) if self.discovery == Some(id) => {
                 self.discovery = None;
-                if self.screen != AppScreen::Secrets {
-                    self.loading = false;
-                }
-                match result {
-                    Ok(vaults) => {
-                        self.vaults = vaults;
+                self.discovery_message = match result {
+                    Ok(discovery) => {
+                        self.vaults = discovery.vaults;
                         apply_vault_search(self);
-                        if self.screen != AppScreen::Secrets {
-                            self.message = Some(if self.vaults.is_empty() {
-                                "No vaults found (press 'v' to retry)".into()
-                            } else if self.displayed_vaults.is_empty() {
-                                "No vaults match search".into()
-                            } else {
-                                format!("Discovered {} vault(s)", self.vaults.len())
-                            });
-                        }
-                        if !self.displayed_vaults.is_empty() {
-                            return EventEffect::Preload;
+                        if discovery.failed_subscriptions > 0 {
+                            format!(
+                                "{} vault(s); {} subscription(s) failed (v to retry)",
+                                self.vaults.len(),
+                                discovery.failed_subscriptions
+                            )
+                        } else if self.vaults.is_empty() {
+                            "No vaults found (v to retry)".into()
+                        } else {
+                            format!("Discovered {} vault(s)", self.vaults.len())
                         }
                     }
-                    Err(error) if self.screen != AppScreen::Secrets => self.message = Some(error),
-                    Err(_) => {}
+                    Err(error) => error,
+                };
+                if self.screen == AppScreen::VaultSelection {
+                    self.message = Some(self.discovery_message.clone());
                 }
             }
             AppEvent::ListBatch(request, names) if self.owns_list(&request) => {
-                self.install_names(&request, names);
+                if let Some(replacement) = self.list.as_mut().unwrap().replacement.as_mut() {
+                    replacement.extend(names);
+                } else {
+                    self.secrets.extend(names);
+                    self.secrets.sort_unstable();
+                    apply_search(self);
+                }
             }
             AppEvent::ListFinished(request, result) if self.owns_list(&request) => {
-                self.lists.remove(&request.vault.1);
+                let list = self.list.take().unwrap();
                 match result {
-                    Ok(names) => self.install_names(&request, names),
-                    Err(error) if self.is_current(&request) => {
-                        self.loading = false;
+                    Ok(()) => {
+                        if let Some(mut names) = list.replacement {
+                            names.sort_unstable();
+                            self.secrets = names;
+                            apply_search(self);
+                        }
+                        self.vault_secret_cache.insert(
+                            request.vault.1,
+                            VaultCacheEntry {
+                                secrets: self.secrets.clone(),
+                                refreshed_at: Instant::now(),
+                                stale: false,
+                            },
+                        );
+                        self.list_incomplete = false;
+                        self.message = Some(format!(
+                            "Loaded {} secrets from {}",
+                            self.secrets.len(),
+                            request.vault.0
+                        ));
+                    }
+                    Err(error) => {
+                        self.invalidate_list(&request.vault);
                         self.message = Some(error);
                     }
-                    Err(_) => {}
                 }
             }
             AppEvent::Copied(request, name, result) if self.owns_action(&request) => {
                 self.action = None;
-                self.loading = false;
                 self.message = Some(match result {
                     Ok(value) => match clipboard(value) {
                         Ok(()) => format!("Secret '{name}' copied to clipboard"),
@@ -217,7 +279,6 @@ impl App {
             }
             AppEvent::Edited(request, name, result) if self.owns_action(&request) => {
                 self.action = None;
-                self.loading = false;
                 match result {
                     Ok(value) => self.open_modal(Modal::Edit {
                         vault: request.vault,
@@ -230,7 +291,6 @@ impl App {
             }
             AppEvent::Written(request, name, result) if self.owns_action(&request) => {
                 self.action = None;
-                self.loading = false;
                 match result {
                     Ok(()) => {
                         self.message =
@@ -244,22 +304,18 @@ impl App {
         }
         EventEffect::None
     }
-
-    pub fn list_pending(&self, vault: &Vault) -> bool {
-        self.lists.contains_key(&vault.1)
-    }
 }
 
 pub enum EventEffect {
     None,
-    Preload,
     Reload(Vault),
 }
 
 /// Apply fuzzy search to produce displayed_secrets
 pub fn apply_search(app: &mut App) {
-    if app.search_query.is_empty() {
-        app.displayed_secrets = app.secrets.clone();
+    let previous = app.displayed_secrets.get(app.selected);
+    let shown = if app.search_query.is_empty() {
+        app.secrets.clone()
     } else {
         let matcher = SkimMatcherV2::default();
         let mut results: Vec<(i64, &String)> = app
@@ -272,15 +328,23 @@ pub fn apply_search(app: &mut App) {
             })
             .collect();
         results.sort_by(|a, b| b.0.cmp(&a.0));
-        app.displayed_secrets = results.into_iter().map(|(_, s)| s.clone()).collect();
-    }
-    app.selected = 0;
-    app.list_state.select(Some(0));
+        results.into_iter().map(|(_, s)| s.clone()).collect()
+    };
+    let selected = previous
+        .and_then(|name| shown.iter().position(|row| row == name))
+        .or_else(|| (!shown.is_empty()).then_some(0));
+    app.displayed_secrets = shown;
+    app.selected = selected.unwrap_or(0);
+    app.list_state.select(selected);
 }
 
 pub fn apply_vault_search(app: &mut App) {
-    if app.vault_search_query.is_empty() {
-        app.displayed_vaults = app.vaults.clone();
+    let previous = app
+        .vault_list_state
+        .selected()
+        .and_then(|index| app.displayed_vaults.get(index));
+    let shown = if app.vault_search_query.is_empty() {
+        app.vaults.clone()
     } else {
         let matcher = SkimMatcherV2::default();
         // We match against the vault name (0th element of tuple)
@@ -294,14 +358,13 @@ pub fn apply_vault_search(app: &mut App) {
             })
             .collect();
         results.sort_by(|a, b| b.0.cmp(&a.0));
-        app.displayed_vaults = results.into_iter().map(|(_, v)| v.clone()).collect();
-    }
-    // Reset selection to top of filtered list
-    if !app.displayed_vaults.is_empty() {
-        app.vault_list_state.select(Some(0));
-    } else {
-        app.vault_list_state.select(None);
-    }
+        results.into_iter().map(|(_, v)| v.clone()).collect()
+    };
+    let selected = previous
+        .and_then(|vault| shown.iter().position(|row| row == vault))
+        .or_else(|| (!shown.is_empty()).then_some(0));
+    app.displayed_vaults = shown;
+    app.vault_list_state.select(selected);
 }
 
 pub enum Write {
@@ -500,12 +563,59 @@ mod tests {
             AppEvent::ListFinished(current, Err("denied".into())),
             no_copy,
         );
-        app.apply_event(
-            AppEvent::ListFinished(old, Ok(vec!["late-a-key".into()])),
-            no_copy,
-        );
+        app.apply_event(AppEvent::ListBatch(old, vec!["late-a-key".into()]), no_copy);
         assert_eq!(app.selected_name(), None);
         assert_eq!(app.message.as_deref(), Some("denied"));
+    }
+
+    #[test]
+    fn incremental_names_preserve_selection_but_only_completion_promotes_the_cache() {
+        let mut app = App::new();
+        app.enter_vault(vault("a"));
+        let request = app.begin_list(vault("a"));
+        app.apply_event(
+            AppEvent::ListBatch(
+                request.clone(),
+                (0..20).map(|i| format!("name-{i:02}")).collect(),
+            ),
+            no_copy,
+        );
+        app.selected = 5;
+        app.list_state.select(Some(5));
+        app.apply_event(
+            AppEvent::ListBatch(request.clone(), vec!["earlier".into()]),
+            no_copy,
+        );
+        assert_eq!(app.selected_name().as_deref(), Some("name-05"));
+        assert!(app.loading());
+        app.apply_event(
+            AppEvent::ListFinished(request, Err("page failed".into())),
+            no_copy,
+        );
+        assert!(!app.has_complete_list());
+        assert_eq!(app.list_label(), "Secrets — incomplete (r to retry)");
+
+        let request = app.begin_list(vault("a"));
+        app.apply_event(
+            AppEvent::ListBatch(request.clone(), vec!["complete".into()]),
+            no_copy,
+        );
+        app.apply_event(AppEvent::ListFinished(request, Ok(())), no_copy);
+        assert!(app.has_complete_list());
+        let refresh = app.begin_list(vault("a"));
+        app.apply_event(
+            AppEvent::ListBatch(refresh.clone(), vec!["unconfirmed".into()]),
+            no_copy,
+        );
+        app.apply_event(
+            AppEvent::ListFinished(refresh, Err("page failed again".into())),
+            no_copy,
+        );
+        assert_eq!(app.secrets, ["complete"]);
+        assert_eq!(app.list_label(), "Secrets — stale (r to retry)");
+        app.leave_vault();
+        assert!(app.enter_vault(vault("a")));
+        assert_eq!(app.secrets, ["complete"]);
     }
 
     #[test]

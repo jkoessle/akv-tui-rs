@@ -1,163 +1,160 @@
-use std::convert::TryInto;
 use std::error::Error;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use azure_core::credentials::TokenCredential;
 use azure_security_keyvault_secrets::{ResourceExt, SecretClient};
 use futures::{TryStreamExt, future::join_all};
 use reqwest::Client;
 use serde_json::Value;
-use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task;
 use tracing::debug;
 
-use crate::model::{AppEvent, Request};
+use crate::model::{AppEvent, Discovery, Request, Vault};
 
-/// Refresh token and return (token_string, fetched_at, ttl).
-/// Uses the SDK get_token and reads expires_on (OffsetDateTime) when available.
-pub async fn refresh_token(
-    credential: Arc<dyn TokenCredential>,
-) -> Result<(String, Instant, Duration), Box<dyn Error>> {
-    debug!("Refreshing token via SDK");
-    let token_response = credential
+pub async fn discover(credential: &dyn TokenCredential) -> Result<Discovery, String> {
+    let token = credential
         .get_token(&["https://management.azure.com/.default"], None)
-        .await?;
-    let token_str = token_response.token.secret().to_string();
-
-    let expires_on: OffsetDateTime = token_response.expires_on;
-    let now = OffsetDateTime::now_utc();
-    let secs_i128 = (expires_on - now).whole_seconds().max(1); // i128
-    // convert i128 -> u64 safely
-    let ttl_secs: u64 = secs_i128.try_into().unwrap_or(55 * 60);
-    let ttl = Duration::from_secs(ttl_secs);
-    let fetched_at = Instant::now();
-    debug!("Token refreshed, ttl={:?}", ttl);
-    Ok((token_str, fetched_at, ttl))
-}
-
-/// Get token then discover vaults in ARM (parallel per-subscription).
-/// Returns optional token info (token_str,fetched_at,ttl) and vault list.
-pub async fn get_token_then_discover(
-    credential: Arc<dyn TokenCredential>,
-) -> Result<(Option<(String, Instant, Duration)>, Vec<(String, String)>), Box<dyn Error>> {
-    // Acquire token
-    let (token_str, fetched_at, ttl) = refresh_token(credential.clone()).await?;
+        .await
+        .map_err(|error| format!("Could not authenticate to Azure: {error}"))?;
     let client = Client::new();
-    // Delegate to internal discovery with real Azure URL
-    let base_url = "https://management.azure.com";
-    let vaults = discover_resources(&client, &token_str, base_url).await?;
-
-    // Fallback to az CLI executed in blocking thread if no vaults found
-    if vaults.is_empty() {
+    let mut discovery = discover_resources(
+        &client,
+        token.token.secret(),
+        "https://management.azure.com",
+    )
+    .await?;
+    if discovery.failed_subscriptions == 0 && discovery.vaults.is_empty() {
         debug!("No vaults from ARM; attempting az CLI fallback");
-        if let Ok(out) = task::spawn_blocking(|| {
+        let output = task::spawn_blocking(|| {
             Command::new("az")
                 .args(["keyvault", "list", "-o", "json"])
                 .output()
         })
-        .await?
-        {
-            if out.status.success() {
-                let data: Value = serde_json::from_slice(&out.stdout)?;
-                if let Some(arr) = data.as_array() {
-                    let mut extra_vaults = Vec::new();
-                    for item in arr {
-                        if let (Some(name), Some(uri)) = (
-                            item["name"].as_str(),
-                            item["properties"]["vaultUri"].as_str(),
-                        ) {
-                            extra_vaults.push((name.to_string(), uri.to_string()));
-                        }
-                    }
-                    // Return a combination of found vaults (though likely only one source will yield results)
-                    // The original logic replaced the empty vector, here we can extend or just return if discover_resources failed to find anything.
-                    // Since vaults is empty here, we can just return the CLI results.
-                    return Ok((Some((token_str, fetched_at, ttl)), extra_vaults));
-                }
-            } else {
-                debug!("az CLI returned non-zero status");
+        .await;
+        if let Ok(Ok(output)) = output {
+            if output.status.success() {
+                let body: Value = serde_json::from_slice(&output.stdout)
+                    .map_err(|_| "Azure CLI returned invalid JSON")?;
+                discovery.vaults = parse_vaults(
+                    body.as_array()
+                        .ok_or("Expected a vault list from Azure CLI")?,
+                )?;
             }
-        } else {
-            debug!("az CLI fallback spawn failed");
         }
     }
-
-    Ok((Some((token_str, fetched_at, ttl)), vaults))
+    Ok(discovery)
 }
 
-/// Internal discovery logic that can be pointed to a mock server
+async fn read_page(
+    client: &Client,
+    token: &str,
+    url: &str,
+) -> Result<(Vec<Value>, Option<String>), String> {
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| format!("Azure request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Azure returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let mut body: Value = response
+        .json()
+        .await
+        .map_err(|_| "Azure returned invalid JSON".to_owned())?;
+    let Some(Value::Array(values)) = body.get_mut("value").map(Value::take) else {
+        return Err("Azure returned a page without a value array".into());
+    };
+    let next = match body.get_mut("nextLink").map(Value::take) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(link)) if !link.is_empty() => Some(link),
+        _ => return Err("Azure returned an invalid nextLink".into()),
+    };
+    Ok((values, next))
+}
+
+fn parse_vaults(values: &[Value]) -> Result<Vec<Vault>, String> {
+    values
+        .iter()
+        .map(|value| {
+            let name = value["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("Azure returned a vault without a name")?;
+            let uri = value["properties"]["vaultUri"]
+                .as_str()
+                .filter(|uri| !uri.is_empty())
+                .ok_or("Azure returned a vault without a URI")?;
+            Ok((name.into(), uri.into()))
+        })
+        .collect()
+}
+
+async fn list_subscription(
+    client: &Client,
+    token: &str,
+    mut next: Option<String>,
+) -> Result<Vec<Vault>, String> {
+    let mut vaults = Vec::new();
+    while let Some(url) = next {
+        let (values, link) = read_page(client, token, &url).await?;
+        vaults.extend(parse_vaults(&values)?);
+        next = link;
+    }
+    Ok(vaults)
+}
+
 async fn discover_resources(
     client: &Client,
-    token_str: &str,
+    token: &str,
     base_url: &str,
-) -> Result<Vec<(String, String)>, Box<dyn Error>> {
-    let mut subs_url = Some(format!("{}/subscriptions?api-version=2020-01-01", base_url));
+) -> Result<Discovery, String> {
+    let mut next = Some(format!("{base_url}/subscriptions?api-version=2020-01-01"));
     let mut subscriptions = Vec::new();
-    let mut vaults: Vec<(String, String)> = Vec::new();
+    while let Some(url) = next {
+        let (values, link) = read_page(client, token, &url)
+            .await
+            .map_err(|error| format!("Could not list subscriptions: {error}"))?;
+        for entry in values {
+            let id = entry["subscriptionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("Azure returned a subscription without an ID")?;
+            subscriptions.push(list_subscription(client, token, Some(format!(
+                "{base_url}/subscriptions/{id}/providers/Microsoft.KeyVault/vaults?api-version=2025-05-01"
+            ))));
+        }
+        next = link;
+    }
 
-    while let Some(url) = subs_url {
-        let resp = client.get(&url).bearer_auth(token_str).send().await?;
-        let page: Value = resp.json().await?;
-
-        if let Some(arr) = page["value"].as_array() {
-            for sub in arr {
-                if let Some(sub_id) = sub["subscriptionId"].as_str() {
-                    subscriptions.push(sub_id.to_string());
-                }
+    let total = subscriptions.len();
+    let mut discovery = Discovery {
+        vaults: Vec::new(),
+        failed_subscriptions: 0,
+    };
+    let mut first_error = None;
+    for result in join_all(subscriptions).await {
+        match result {
+            Ok(vaults) => discovery.vaults.extend(vaults),
+            Err(error) => {
+                discovery.failed_subscriptions += 1;
+                first_error.get_or_insert(error);
             }
         }
-
-        subs_url = page["nextLink"].as_str().map(|s| s.to_string());
     }
-
-    let mut futures = Vec::new();
-    for sub_id in subscriptions {
-        let client_clone = client.clone();
-        let bearer_clone = token_str.to_string();
-        // We need to pass the base_url into the future, but we can't easily capture it if it's a reference unless we clone a String
-        let base_url_owned = base_url.to_string();
-
-        futures.push(async move {
-            let mut vaults_list = Vec::new();
-            let mut next_link = Some(format!(
-                "{}/subscriptions/{}/providers/Microsoft.KeyVault/vaults?api-version=2025-05-01",
-                base_url_owned, sub_id
-            ));
-
-            while let Some(url) = next_link {
-                let resp = client_clone
-                    .get(&url)
-                    .bearer_auth(&bearer_clone)
-                    .send()
-                    .await
-                    .ok()?;
-                let page: Value = resp.json().await.ok()?;
-
-                if let Some(v) = page["value"].as_array() {
-                    for item in v {
-                        if let (Some(name), Some(uri)) = (
-                            item["name"].as_str(),
-                            item["properties"]["vaultUri"].as_str(),
-                        ) {
-                            vaults_list.push((name.to_string(), uri.to_string()));
-                        }
-                    }
-                }
-                next_link = page["nextLink"].as_str().map(|s| s.to_string());
-            }
-            Some(vaults_list)
-        });
+    if let Some(error) = first_error.filter(|_| discovery.failed_subscriptions == total) {
+        return Err(format!(
+            "Could not discover vaults in {total} subscription(s): {error}"
+        ));
     }
-
-    let results = join_all(futures).await;
-    for opt in results.into_iter().flatten() {
-        vaults.extend(opt);
-    }
-
-    Ok(vaults)
+    discovery.vaults.sort_unstable();
+    discovery.vaults.dedup();
+    Ok(discovery)
 }
 
 #[cfg(test)]
@@ -232,7 +229,9 @@ mod tests {
         // Run discovery
         let res = discover_resources(&client, "fake_token", &mock_server.uri()).await;
         assert!(res.is_ok());
-        let mut vaults = res.unwrap();
+        let discovery = res.unwrap();
+        assert_eq!(discovery.failed_subscriptions, 0);
+        let mut vaults = discovery.vaults;
         // Sort for deterministic comparison
         vaults.sort();
 
@@ -259,24 +258,88 @@ mod tests {
             assert!(vaults.contains(&e), "Missing {:?}", e);
         }
     }
+
+    #[tokio::test]
+    async fn discovery_distinguishes_partial_total_and_empty_results() {
+        let server = MockServer::start().await;
+        let client = Client::new();
+        const GOOD: &str = "/subscriptions/good/providers/Microsoft.KeyVault/vaults";
+        const DENIED: &str = "/subscriptions/denied/providers/Microsoft.KeyVault/vaults";
+        let subscriptions = |values| {
+            Mock::given(method("GET"))
+                .and(path("/subscriptions"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": values})),
+                )
+        };
+        let good = Mock::given(method("GET"))
+            .and(path(GOOD))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [{"name": "good", "properties": {"vaultUri": "https://good.example"}}]
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let _denied = Mock::given(method("GET"))
+            .and(path(DENIED))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(serde_json::json!({"value": []})),
+            )
+            .mount_as_scoped(&server)
+            .await;
+
+        let mixed = subscriptions(
+            serde_json::json!([{"subscriptionId": "good"}, {"subscriptionId": "denied"}]),
+        )
+        .mount_as_scoped(&server)
+        .await;
+        let result = discover_resources(&client, "fake", &server.uri())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.vaults,
+            [("good".into(), "https://good.example".into())]
+        );
+        assert_eq!(result.failed_subscriptions, 1);
+        drop(mixed);
+        drop(good);
+
+        let all_denied = subscriptions(serde_json::json!([{"subscriptionId": "denied"}]))
+            .mount_as_scoped(&server)
+            .await;
+        let result = discover_resources(&client, "fake", &server.uri()).await;
+        assert!(matches!(result, Err(error) if error.contains("HTTP 403")));
+        drop(all_denied);
+
+        let _empty = subscriptions(serde_json::json!([]))
+            .mount_as_scoped(&server)
+            .await;
+        let result = discover_resources(&client, "fake", &server.uri())
+            .await
+            .unwrap();
+        assert!(result.vaults.is_empty());
+        assert_eq!(result.failed_subscriptions, 0);
+    }
 }
 
 pub async fn list_secrets(
     client: SecretClient,
     tx: &UnboundedSender<AppEvent>,
     request: &Request,
-    incremental: bool,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<(), Box<dyn Error>> {
     let mut pager = client.list_secret_properties(None)?.into_stream();
     let mut names = Vec::new();
     const BATCH: usize = 20;
     while let Some(item) = pager.try_next().await? {
-        if let Ok(rid) = item.resource_id() {
-            names.push(rid.name);
-            if incremental && names.len() % BATCH == 0 {
-                let _ = tx.send(AppEvent::ListBatch(request.clone(), names.clone()));
-            }
+        names.push(item.resource_id()?.name);
+        if names.len() == BATCH {
+            let _ = tx.send(AppEvent::ListBatch(
+                request.clone(),
+                std::mem::take(&mut names),
+            ));
         }
     }
-    Ok(names)
+    if !names.is_empty() {
+        let _ = tx.send(AppEvent::ListBatch(request.clone(), names));
+    }
+    Ok(())
 }
