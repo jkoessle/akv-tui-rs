@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -458,7 +459,7 @@ pub fn apply_search(app: &mut App) {
                     .map(|score| (score, s))
             })
             .collect();
-        results.sort_by(|a, b| b.0.cmp(&a.0));
+        results.sort_by_key(|result| Reverse(result.0));
         results.into_iter().map(|(_, s)| s.clone()).collect()
     };
     let selected = previous
@@ -487,7 +488,7 @@ pub fn apply_vault_search(app: &mut App) {
                     .map(|score| (score, v))
             })
             .collect();
-        results.sort_by(|a, b| b.0.cmp(&a.0));
+        results.sort_by_key(|result| Reverse(result.0));
         results.into_iter().map(|(_, v)| v.clone()).collect()
     };
     let selected = previous
