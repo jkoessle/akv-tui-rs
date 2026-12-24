@@ -78,7 +78,7 @@ impl Service {
         tokio::spawn(async move {
             let result = async {
                 let client = SecretClient::new(&request.vault.1, service.credential, None)?;
-                let secret = client.get_secret(&name, None).await?.into_body()?;
+                let secret = client.get_secret(&name, None).await?.into_model()?;
                 Ok::<_, azure_core::Error>(secret.value)
             }
             .await
@@ -246,6 +246,9 @@ fn handle_key(app: &mut App, service: &Service, key: KeyEvent, area: Rect) -> bo
         return true;
     }
     let code = key.code;
+    if code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        return false;
+    }
     if code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
         if app.modal.is_none() && !app.filter_editing() && ui::fits(area) {
             app.open_picker();
@@ -282,7 +285,7 @@ fn handle_key(app: &mut App, service: &Service, key: KeyEvent, area: Rect) -> bo
         return true;
     }
     match code {
-        KeyCode::Esc | KeyCode::Char('q') => return false,
+        KeyCode::Char('q') => return false,
         KeyCode::Char('?') => {
             app.open_modal(Modal::Help);
             return true;
@@ -495,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn both_lists_keep_the_filter_visible_and_escape_clears_before_quitting() {
+    fn both_lists_keep_the_filter_visible_and_escape_clears_without_quitting() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let service = Service {
             credential: Arc::new(FixtureCredential),
@@ -549,7 +552,10 @@ mod tests {
         assert_eq!(app.displayed_secrets, ["qa-key"]);
         assert!(press(&mut app, &service, KeyCode::Esc));
         assert_eq!(app.displayed_secrets, ["plain", "qa-key"]);
-        assert!(!press(&mut app, &service, KeyCode::Esc));
+        assert!(press(&mut app, &service, KeyCode::Esc));
+        assert!(!press(&mut app, &service, KeyCode::Char('q')));
+        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!handle_key(&mut app, &service, interrupt, VIEW));
     }
 
     #[test]

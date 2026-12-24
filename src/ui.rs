@@ -22,7 +22,7 @@ const HELP: [&str; 10] = [
     "r            Refresh secret names",
     "a / e / d    Add / edit / delete secret",
     "F2           Reveal or hide value while editing",
-    "q            Quit",
+    "q / Ctrl+C   Quit",
 ];
 
 pub fn fits(area: Rect) -> bool {

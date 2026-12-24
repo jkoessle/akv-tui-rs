@@ -134,7 +134,7 @@ akv
 | `v` | Back to vault selection / Rediscover vaults from that screen |
 | `F2` | Reveal or hide the value while adding or editing |
 | `?` | Show keyboard shortcuts |
-| `q` | Quit application |
+| `q` / `Ctrl+C` | Quit application |
 
 To copy from a vault you’ve already opened, press `Ctrl+P`, type terms such as `prod db`, and select the `vault / secret` pair. Enter fetches and copies its current value without displaying it. The picker searches names from completed lists only; it doesn’t list unopened vaults or read values as you type. If the read fails, your clipboard is unchanged.
 

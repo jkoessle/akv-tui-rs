@@ -12,6 +12,10 @@ use tracing::debug;
 
 use crate::model::{AppEvent, Discovery, Request, Vault};
 
+const API_VERSION_SUBSCRIPTIONS: &str = "2020-01-01";
+// The RBAC transition requires 2026-02-01 before February 27, 2027.
+const API_VERSION_VAULTS: &str = "2025-05-01";
+
 pub async fn discover(credential: &dyn TokenCredential) -> Result<Discovery, String> {
     let token = credential
         .get_token(&["https://management.azure.com/.default"], None)
@@ -114,7 +118,9 @@ async fn discover_resources(
     token: &str,
     base_url: &str,
 ) -> Result<Discovery, String> {
-    let mut next = Some(format!("{base_url}/subscriptions?api-version=2020-01-01"));
+    let mut next = Some(format!(
+        "{base_url}/subscriptions?api-version={API_VERSION_SUBSCRIPTIONS}"
+    ));
     let mut subscriptions = Vec::new();
     while let Some(url) = next {
         let (values, link) = read_page(client, token, &url)
@@ -126,7 +132,7 @@ async fn discover_resources(
                 .filter(|id| !id.is_empty())
                 .ok_or("Azure returned a subscription without an ID")?;
             subscriptions.push(list_subscription(client, token, Some(format!(
-                "{base_url}/subscriptions/{id}/providers/Microsoft.KeyVault/vaults?api-version=2025-05-01"
+                "{base_url}/subscriptions/{id}/providers/Microsoft.KeyVault/vaults?api-version={API_VERSION_VAULTS}"
             ))));
         }
         next = link;
