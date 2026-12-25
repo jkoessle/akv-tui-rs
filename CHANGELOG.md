@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/jkoessle/akv-tui-rs/compare/v0.1.1...v1.0.0) - 2026-12-25
+
+### Added
+
+- streamline secret workflow ([#29](https://github.com/jkoessle/akv-tui-rs/pull/29))
+
+### Other
+
+- *(deps)* bump dirs from 6.0.0 to 7.0.0 ([#32](https://github.com/jkoessle/akv-tui-rs/pull/32))
+- prepare v1.0.0 ([#31](https://github.com/jkoessle/akv-tui-rs/pull/31))
+
 ### Added
 
 - Search across vaults on demand, filter by environment, subscription, tags and expiry, and revisit favorites and recent copies.

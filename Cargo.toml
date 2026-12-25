@@ -1,6 +1,6 @@
 [package]
 name = "akv-tui-rs"
-version = "0.1.1"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "A fast, intuitive terminal user interface (TUI) for managing Azure Key Vault secrets with fuzzy search, clipboard integration, and cross-platform support"
