@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Search across vaults on demand, filter by environment, subscription, tags and expiry, and revisit favorites and recent copies.
+- Inspect secret health, copy earlier versions, restore a value as a new version and recover soft-deleted secrets.
+- Use `--read-only`, protected vaults, configurable confirmations and clipboard expiry.
+- Open a vault directly or run `search`, `list`, `info`, `history`, `copy` and `doctor`.
+- Add checksummed release binaries for Linux and macOS on x64 and ARM64, and Windows x64.
+
+### Changed
+
+- Show Azure account and subscription context, stream discovery results and adapt the view to the terminal size.
+- **Editor:** `Enter` inserts a newline in a value. Use `Ctrl+S` to submit. Pasting does not submit.
+- Require Rust 1.90 or later for source builds and use Azure CLI for authentication.
+
+### Security
+
+- Update Azure SDK, HTTP, terminal and clipboard dependencies. Check the locked dependency graph against RustSec in CI.
+- Reject ambiguous creates, detect stale edits and avoid automatic write retries. Check continuation origins before following Azure pagination.
+- Attempt to clear unchanged clipboard contents on timeout or exit. Keep values out of persisted history and command output.
+
 ## [0.1.1](https://github.com/jkoessle/akv-tui-rs/compare/v0.1.0...v0.1.1) - 2026-02-07
 
 ### Added

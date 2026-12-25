@@ -15,48 +15,74 @@ on:
         type: string
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   build-binaries:
-    name: Build Binaries
-    permissions:
-      contents: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
-      TARGET: ${{ matrix.target }}
+    name: Build ${{ matrix.target }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: .exe
     runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ inputs.tag || github.event.release.tag_name }}
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      
-      - name: Install XCB dependencies
-        if: matrix.os == 'ubuntu-latest'
+      - name: Build release binary
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb-shape0-dev libxcb-xfixes0-dev
+          cargo build --release --locked --target "$TARGET" --bin akv
+          cp "target/$TARGET/release/akv$EXT" "akv-$TARGET$EXT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: akv-${{ matrix.target }}
+          path: akv-${{ matrix.target }}${{ matrix.ext }}
+          if-no-files-found: error
 
-      - name: Build
-        run: cargo build --release --locked --target "$TARGET" --verbose
-
-      - name: Rename Binary
-        run: cp "target/$TARGET/release/akv" "akv-$TARGET"
-
-      - name: Upload Binary to Release
+  publish:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: akv-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum akv-* > SHA256SUMS
+      - name: Attest binaries and checksums
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Upload to existing release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "akv-$TARGET"
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" dist/akv-* dist/SHA256SUMS
 

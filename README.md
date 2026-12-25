@@ -11,174 +11,128 @@
     <img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg"></a>
   <br>
   <br>
-  A fast, intuitive terminal user interface for managing Azure Key Vault secrets with fuzzy search, clipboard integration, and cross-platform support.
+  Find, copy and rotate Azure Key Vault secrets without leaving your terminal.
 </p>
 
-<img src="assets/demo.gif" alt="akv-tui demo"/>
+![Switching vaults and finding secrets in the quick picker with synthetic data](assets/demo.gif)
 
-## Quick Start
+## Quick start
 
-### Install
+This branch describes the upcoming release. To try it from this checkout, use Rust 1.90 or later and [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.54 or later:
 
-`akv-tui-rs` runs on Linux, macOS, and Windows. It can be installed from cargo, precompiled binaries, or source.
-
-For example, to install from `cargo`:
-
-```shell
-cargo install akv-tui-rs --locked
+```sh
+cargo install --path . --locked
+az login
+az account show
+akv --read-only
 ```
+
+Check the user and tenant before opening a vault. `akv` discovers vaults across accessible subscriptions in **public Azure**. ARM access lets you discover vaults; listing secrets and reading their values require separate Key Vault permissions and network access. After switching accounts, return to vault selection and press `v` to rediscover.
+
+Choose a vault with `↑`/`↓` and `Enter`, press `/` to filter, then press `Enter` to apply the filter. Press `Enter` on a secret to fetch and copy its latest value. Read-only mode still allows copying.
 
 <details>
+<summary>Installing published versions</summary>
 
-<summary>All installation methods</summary>
+`cargo install akv-tui-rs --locked` installs the latest published crate, which may not include the features on this branch.
 
-### Cargo
+From [Releases](https://github.com/jkoessle/akv-tui-rs/releases), download the binary for Linux (GNU x64 or ARM64), macOS (Intel or Apple silicon) or Windows (x64 `.exe`). Compare its SHA-256 digest with the matching entry in `SHA256SUMS` before putting it on your PATH as `akv` or `akv.exe`.
 
-[![Crates.io](https://img.shields.io/crates/v/akv-tui-rs)](https://crates.io/crates/akv-tui-rs)
-
-```shell
-cargo install akv-tui-rs --locked
-```
-
-### One-line Installer (Linux/macOS)
-
-```shell
-curl -fsSL https://raw.githubusercontent.com/jkoessle/akv-tui-rs/main/install.sh | sh
-```
-
-### Manual Download
-
-Download the pre-built binary for your platform from the [Releases](https://github.com/jkoessle/akv-tui-rs/releases) page.
-
-### Build from Source
-
-#### Prerequisites (Linux)
-
-On Linux, you might need to install XCB development libraries:
-
-```bash
-sudo apt-get install libxcb-shape0-dev libxcb-xfixes0-dev
-```
-
-#### Steps
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/jkoessle/akv-tui-rs.git
-   cd akv-tui-rs
-   ```
-
-2. Run directly:
-   ```bash
-   cargo run
-   ```
-
-3. Or install globally:
-   ```bash
-   cargo install --path .
-   ```
+On Linux and macOS, `sh install.sh` from this checkout downloads and verifies the latest binary before replacing `$HOME/.local/bin/akv`. Set `AKV_INSTALL_DIR` to change the destination. The installer refuses older releases without a checksum manifest. Use the source install above until a checksummed release is published.
 
 </details>
 
-### Run
+## Find a secret
 
-To run `akv-tui-rs` with default settings, use the following command:
+`Ctrl+P` searches completed vault lists in this session without making new list requests. `Ctrl+G` explicitly indexes names and metadata from all discovered vaults. This can make many Azure requests; `Esc` cancels the scan. Neither search fetches values while you type.
 
-```shell
-akv
-```
+Combine fuzzy terms with filters. Every term must match:
 
-> ⓘ Note:
->
-> You must be authenticated with Azure CLI (`az login`) before running the tool.
+| Query | Match |
+| --- | --- |
+| `prod db` | Vault / secret pairs matching both terms |
+| `vault:billing sub:engineering` | Vault and subscription names containing the given text |
+| `env:production expires:30d` | Configured production vaults with secrets expiring in the next 30 days |
+| `is:expired` / `is:pending` | Expired / not yet valid |
+| `is:disabled` / `is:enabled` | Disabled / enabled |
+| `tag:owner` / `tag:owner=platform` | Tag present / matching key and value |
 
-## Features
+![Wide terminal showing a vault list, secret expiry and metadata, using synthetic data](assets/screenshot.png)
 
-- **⚡ Fast & Efficient**: Built with Rust for maximum performance and minimal resource usage
-- **🔍 Fuzzy Search**: Quickly find secrets with intelligent fuzzy matching
-- **📋 Clipboard Integration**: Copy secret values with a single keypress
-- **💾 Smart Caching**: Reduces API calls and improves response times
-- **🖥️ Cross-Platform**: Works seamlessly on Linux, macOS, and Windows
-- **🎯 Intuitive**: Vim-style keybindings and clean interface for productivity
-
-### Secret Management
-
-- **Vault Discovery**: Automatically discovers accessible Key Vaults in your Azure subscription
-- **List Secrets**: Browse all secrets with fuzzy search filtering
-- **View Values**: Securely view secret values
-- **Add Secrets**: Create new secrets directly from the TUI
-- **Edit Secrets**: Update existing secret values
-- **Delete Secrets**: Soft-delete secrets when no longer needed
-
-## Usage
-
-1. **Authenticate**: Run `az login` in your terminal if you haven't already
-2. **Start the Tool**: Run `akv`
-3. **Select Vault**: Use arrow keys or `j`/`k` to select a vault from the list and press `Enter`
-4. **Manage Secrets**: Use the keybindings below to interact with secrets
-
-### Keybindings
+## Keyboard controls
 
 | Key | Action |
 | --- | --- |
-| `j` / `↓` | Move selection down |
-| `k` / `↑` | Move selection up |
-| `Enter` | Open vault / Copy the latest secret value / Apply a filter while typing |
-| `/` | Edit the current filter |
-| `Esc` | Clear filter or close dialog |
-| `Ctrl+P` | Find a secret in the vaults you’ve opened this session |
-| `a` | Add new secret |
-| `e` | Edit selected secret |
-| `d` | Delete selected secret |
-| `r` | Refresh secret names |
-| `v` | Back to vault selection / Rediscover vaults from that screen |
-| `F2` | Reveal or hide the value while adding or editing |
-| `?` | Show keyboard shortcuts |
-| `q` / `Ctrl+C` | Quit application |
+| `j` / `k` or `↓` / `↑` | Move the selection |
+| `Enter` | Open a vault, apply a filter, or copy a selected secret or version |
+| `/` / `Esc` | Edit a filter / clear a filter, close a dialog or cancel background work |
+| `Tab` | Switch panes in a wide terminal, or fields when adding a secret |
+| `v` / `r` | Return to vault selection (`v` again rediscovers) / refresh the current list |
+| `Ctrl+P` / `Ctrl+G` | Search this session / index all vaults |
+| `Space` / `Ctrl+F` / `Ctrl+R` | Toggle favorite / favorites / recently copied targets |
+| `i` | Inspect metadata, tags and vault health |
+| `a` / `e` / `d` | Add / edit / soft-delete |
+| `F2` / `Ctrl+S` | Toggle value visibility / submit the editor |
+| `h` / `D` | Browse versions / soft-deleted secrets |
+| `r` in versions or deleted secrets | Restore as a new version / recover a deleted secret |
+| `Ctrl+X` | Cancel a pending copy and clear matching clipboard text |
+| `?` / `q` / `Ctrl+C` | Help / quit / interrupt |
 
-To copy from a vault you’ve already opened, press `Ctrl+P`, type terms such as `prod db`, and select the `vault / secret` pair. Enter fetches and copies its current value without displaying it. The picker searches names from completed lists only; it doesn’t list unopened vaults or read values as you type. If the read fails, your clipboard is unchanged.
+**Editing:** Values start masked. In the value field, `Enter` inserts a newline; pasting multiline text does not submit. Use `Ctrl+S` to save and `Esc` to cancel. Revealed text can be visible in screen recordings.
+
+**Writes:** Creation checks that the name is absent. Edits and restores recheck the current version and preserve its writable metadata. These checks require read access and are not atomic with the write: another writer can still race the final request. If the result is uncertain, refresh and check version history before retrying. Quitting waits for a pending write. Recovery depends on Azure retention and permissions; there is no purge action.
+
+## Commands
+
+```sh
+akv --vault atlas-dev
+akv search 'env:production db'
+akv list atlas-dev
+akv info atlas-dev/db-reader
+akv history atlas-dev/db-reader
+akv copy atlas-dev/db-reader
+akv doctor
+akv --help
+```
+
+`search` opens the interactive picker. `list`, `info` and `history` print names or metadata, not values. `copy` writes to the system clipboard, not stdout, and stays open until timeout or `Ctrl+C`. Use vault names, not URLs. Never pass a secret value as an argument.
+
+**Clipboard limits:** After 30 seconds by default, on manual clear or on normal exit, `akv` attempts to clear the text only if it still matches the last copy. This is best effort: an identical replacement is indistinguishable, another app can write between check and clear, and clipboard managers may retain history. Disable clipboard history or sync if your environment requires it.
 
 ## Configuration
 
-**Debug Logging**: Run with `--debug` to enable logging to `azure_tui.log` in the current directory:
+No configuration file is required. Set `AKV_CONFIG` to an explicit TOML file or use the platform default:
 
-```bash
-akv --debug
+- Linux: `$XDG_CONFIG_HOME/akv/config.toml` (usually `~/.config/akv/config.toml`)
+- macOS: `~/Library/Application Support/akv/config.toml`
+- Windows: `%APPDATA%\\akv\\config.toml`
+
+The example shows the defaults plus a protected vault:
+
+```toml
+[security]
+read_only = false
+clipboard_timeout = 30  # seconds, 1–3600
+confirm_updates = true
+confirm_deletes = true
+persist_history = false
+
+[discovery]
+max_concurrency = 6     # 1–32
+
+[[vaults]]
+name = "atlas-prod"
+environment = "production"
+protected = true
 ```
 
-## Use Cases
+Protected vaults require uppercase `Y` to confirm writes, even when other confirmations are off. `--read-only` or `read_only = true` prevents all Key Vault writes. Unknown settings, invalid limits and missing explicit files stop startup.
 
-- **DevOps Engineers**: Quickly retrieve secrets during deployment and troubleshooting
-- **Developers**: Access API keys, connection strings, and credentials without leaving the terminal
-- **Security Teams**: Audit and manage secrets across multiple Azure Key Vaults
+Favorites are stored by tenant and user in `akv/preferences.json` under the platform's local data directory. Recents stay in memory unless `persist_history` is enabled. These references include vault and secret names, not values. Treat names and tags as sensitive metadata.
 
 ## Troubleshooting
 
-<details>
-
-<summary>Common issues and solutions</summary>
-
-### Authentication Issues
-
-- Ensure you're logged in with Azure CLI: `az login`
-- Verify you have appropriate permissions on the Key Vault (Get, List permissions for secrets)
-- Check your Azure subscription is active: `az account show`
-
-### Build Issues on Linux
-
-If you encounter linking errors related to XCB libraries:
-
-```bash
-sudo apt-get install libxcb-shape0-dev libxcb-xfixes0-dev
-```
-
-### Clipboard Not Working
-
-- **Linux**: Ensure `xclip` or `xsel` is installed
-- **macOS**: Clipboard should work out of the box
-- **Windows**: Clipboard should work out of the box
-
-</details>
+Run `akv doctor` to check CLI login, ARM discovery and clipboard initialization without reading clipboard contents. For a `403`, check both Key Vault permissions and firewall or private endpoint access. On Linux, copying requires an accessible X11 or supported Wayland clipboard. `akv --debug` enables TUI diagnostics in `azure_tui.log` in the current directory. Redact identifying details before sharing output.
 
 ## Acknowledgements
 

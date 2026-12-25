@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::{app::Write, azure::Metadata, editor::Editor, history::Version};
 use ratatui::widgets::ListState;
 
 pub type Vault = (String, String); // name, URI
@@ -21,15 +22,36 @@ pub enum Modal {
     Add {
         vault: Vault,
         name: String,
-        value: String,
+        value: Editor,
         reveal: bool,
         input_mode: AddInputMode,
     },
     Edit {
         vault: Vault,
         name: String,
-        value: String,
+        version: String,
+        value: Editor,
         reveal: bool,
+    },
+    Confirm {
+        write: Write,
+        protected: bool,
+    },
+    History {
+        vault: Vault,
+        name: String,
+        versions: Vec<Version>,
+        state: ListState,
+    },
+    Deleted {
+        vault: Vault,
+        names: Vec<String>,
+        state: ListState,
+    },
+    Details {
+        title: String,
+        rows: Vec<String>,
+        offset: u16,
     },
     ConfirmDelete {
         vault: Vault,
@@ -37,8 +59,28 @@ pub enum Modal {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    Session,
+    Global,
+    Favorites,
+    Recent,
+}
+impl Scope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Session => "Quick picker",
+            Self::Global => "All vaults",
+            Self::Favorites => "Favorites",
+            Self::Recent => "Recently copied",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Picker {
+    pub scope: Scope,
     pub query: String,
     pub list_state: ListState,
     pub entries: Vec<PickerEntry>,
@@ -65,15 +107,24 @@ pub enum AppScreen {
 
 pub enum AppEvent {
     Discovery(u64, Result<Discovery, String>),
+    Account(u64, Result<std::sync::Arc<crate::session::Session>, String>),
+    Progress(u64, Vec<Vault>, String),
+    Metadata(Request, Vec<(String, Metadata)>),
+    Indexed(u64, Vault, Result<Vec<(String, Metadata)>, String>),
+    IndexDone(u64),
+    Versions(Request, String, Result<Vec<Version>, String>),
+    Deleted(Request, Result<Vec<String>, String>),
     ListBatch(Request, Vec<String>),
     ListFinished(Request, Result<(), String>),
     Copied(Request, String, Result<String, String>),
-    Edited(Request, String, Result<String, String>),
+    Edited(Request, String, Result<(String, String), String>),
     Written(Request, String, Result<(), String>),
 }
 
 #[derive(Debug, Clone)]
 pub struct VaultCacheEntry {
+    pub metadata: std::collections::HashMap<String, Metadata>,
+    pub generation: u64,
     pub secrets: Vec<String>,
     pub refreshed_at: Instant,
     pub stale: bool,

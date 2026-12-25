@@ -1,6 +1,7 @@
 [workspace]
 allow_dirty = false
-dependencies_update = true 
+dependencies_update = true
+custom_major_increment_regex = "^major$"
 
 [[package]]
 name = "akv-tui-rs"
