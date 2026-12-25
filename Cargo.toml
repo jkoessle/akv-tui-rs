@@ -23,7 +23,7 @@ azure_identity = "1"
 azure_security_keyvault_secrets = "1.0.1"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
-dirs = "6"
+dirs = "7"
 futures = "0.3.34"
 fuzzy-matcher = "0.3.7"
 ratatui = "0.30.2"
