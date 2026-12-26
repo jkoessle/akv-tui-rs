@@ -7,14 +7,23 @@
 
 Find, copy and rotate Azure Key Vault secrets without leaving your terminal.
 
-![Browsing vaults and searching for secrets with synthetic data](assets/demo.gif)
+## Install
+
+**Linux (glibc) and macOS · x64 and ARM64**
+
+```sh
+curl -q --proto '=https' -fsSL https://raw.githubusercontent.com/jkoessle/akv-tui-rs/main/install.sh | sh
+```
+
+The [installer](install.sh) verifies the release checksum and installs `akv` to `~/.local/bin`. To install elsewhere, set `AKV_INSTALL_DIR`.
+
+- **Windows x64 or manual install:** Download the binary from [GitHub Releases](https://github.com/jkoessle/akv-tui-rs/releases), verify it against `SHA256SUMS`, then put it on your `PATH` as `akv` or `akv.exe`.
+- **With Cargo:** Run `cargo install akv-tui-rs --locked` for the published crate, or `cargo install --path . --locked` from a checkout. Building this checkout requires Rust 1.90 or later.
 
 ## Quick start
 
-Use [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.54 or later with **public Azure** and a terminal at least 58 columns by 14 rows. To install from this checkout, use Rust 1.90 or later:
-
+Use [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.54 or later with **public Azure**.
 ```sh
-cargo install --path . --locked
 az login
 az account show
 akv --read-only
@@ -26,13 +35,7 @@ akv --read-only
 4. Check the selected name and vault. Press `c` to copy the latest value. **Read-only mode allows copying** but blocks Key Vault writes. To copy an older version, press `Enter` on a secret, select the version and press `c`.
 5. Press `v` to return to the vault list. Type `:gs redis` and press `Enter` to search completed lists. To include other discovered vaults, press `Ctrl+G`. This can make many Azure requests. Press `Esc` while browsing to stop the scan; completed lists remain available.
 
-## Installation options
-
-`cargo install akv-tui-rs --locked` installs the latest published crate. Published versions may differ from this checkout.
-
-From [Releases](https://github.com/jkoessle/akv-tui-rs/releases), download the binary for Linux (GNU x64 or ARM64), macOS (Intel or Apple silicon) or Windows (x64 `.exe`). Compare its SHA-256 digest with the matching entry in `SHA256SUMS` before putting it on your PATH as `akv` or `akv.exe`.
-
-On Linux and macOS, `sh install.sh` from this checkout downloads and verifies the latest binary before replacing `$HOME/.local/bin/akv`. Set `AKV_INSTALL_DIR` to change the destination. The installer refuses releases without a checksum manifest. If the manifest is unavailable, install from source.
+![Browsing vaults and searching for secrets with synthetic data](assets/demo.gif)
 
 ## Find a secret
 
@@ -183,4 +186,4 @@ This project is licensed under the [Apache License 2.0](LICENSE).
 
 ---
 
-*This project was built with the assistance of [Antigravity](https://antigravity.google) and LLMs.*
+*This project was built with the assistance of [oh-my-pi](https://github.com/can1357/oh-my-pi), [Antigravity](https://antigravity.google) and various LLMs.*
