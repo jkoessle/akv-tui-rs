@@ -5,7 +5,13 @@ use azure_core::{
     error::ErrorKind,
 };
 use azure_identity::{AzureCliCredential, AzureCliCredentialOptions};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::Mutex, time::timeout};
 
 #[derive(Debug)]
@@ -13,12 +19,22 @@ pub struct Session {
     pub tenant: String,
     pub user: String,
     cli: Arc<AzureCliCredential>,
+    changed: AtomicBool,
     vault_token: Mutex<Option<AccessToken>>,
 }
 
 impl Session {
     pub async fn connect() -> Result<Arc<Self>, String> {
         let (tenant, user) = azure::account().await?;
+        Self::new(tenant, user)
+    }
+
+    #[cfg(test)]
+    pub fn fixture(tenant: &str, user: &str) -> Arc<Self> {
+        Self::new(tenant.into(), user.into()).unwrap()
+    }
+
+    fn new(tenant: String, user: String) -> Result<Arc<Self>, String> {
         let cli = AzureCliCredential::new(Some(AzureCliCredentialOptions {
             tenant_id: Some(tenant.clone()),
             ..Default::default()
@@ -28,17 +44,24 @@ impl Session {
             tenant,
             user,
             cli,
+            changed: AtomicBool::new(false),
             vault_token: Mutex::new(None),
         }))
     }
 
+    pub fn identity_changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+
     pub async fn verify(&self) -> Result<(), String> {
         let (tenant, user) = azure::account().await?;
-        if self.tenant == tenant && self.user == user {
-            Ok(())
-        } else {
-            Err("Azure account changed. Rediscover vaults before continuing.".into())
+        if self.tenant != tenant || self.user != user {
+            self.changed.store(true, Ordering::Release);
         }
+        if self.identity_changed() {
+            return Err("Azure account changed. Rediscover vaults before continuing.".into());
+        }
+        Ok(())
     }
 
     async fn acquire(
@@ -68,6 +91,12 @@ impl TokenCredential for Session {
         scopes: &[&str],
         options: Option<TokenRequestOptions<'_>>,
     ) -> azure_core::Result<AccessToken> {
+        if self.identity_changed() {
+            return Err(Error::new(
+                ErrorKind::Credential,
+                "Rediscover vaults before continuing",
+            ));
+        }
         match scopes {
             ["https://management.azure.com/.default"] => self.acquire(scopes, options).await,
             ["https://vault.azure.net/.default"] => {

@@ -1,17 +1,18 @@
 use crate::azure::Metadata;
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 pub struct Query<'a> {
     terms: Vec<Term<'a>>,
     matcher: SkimMatcherV2,
     now: OffsetDateTime,
+    pub needs_metadata: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Term<'a> {
-    Text(&'a str),
+    Text(&'a str, Option<i64>),
     Vault(&'a str),
     Environment(&'a str),
     Subscription(&'a str),
@@ -26,7 +27,7 @@ enum Term<'a> {
 impl<'a> Term<'a> {
     fn parse(word: &'a str) -> Self {
         let Some((field, value)) = word.split_once(':') else {
-            return Self::Text(word);
+            return Self::Text(word, None);
         };
         if value.is_empty() {
             return Self::Invalid;
@@ -55,47 +56,86 @@ impl<'a> Term<'a> {
                 Some((key, expected)) => Self::Tag(key, Some(expected)),
                 None => Self::Tag(value, None),
             },
-            _ => Self::Text(word),
+            _ => Self::Text(word, None),
         }
     }
 }
 
 impl<'a> Query<'a> {
     pub fn new(input: &'a str) -> Self {
+        let terms: Vec<_> = input.split_whitespace().map(Term::parse).collect();
         Self {
-            terms: input.split_whitespace().map(Term::parse).collect(),
+            needs_metadata: terms.iter().any(|term| {
+                matches!(
+                    term,
+                    Term::Enabled(_)
+                        | Term::Expired
+                        | Term::Pending
+                        | Term::Expires(_)
+                        | Term::Tag(..)
+                )
+            }),
+            terms,
             matcher: SkimMatcherV2::default().ignore_case(),
             now: OffsetDateTime::now_utc(),
         }
     }
 
-    /// All terms must match. Only fuzzy label terms affect ordering.
-    pub fn score(
-        &self,
-        label: &str,
+    /// Check common filters once per group. An optional second fuzzy field
+    /// (e.g. vault in global search) is scored independently of the row name.
+    pub fn scope(
+        &mut self,
         vault: &str,
         env: &str,
         subscription: &str,
+        subscription_id: &str,
+        extra: &str,
+    ) -> bool {
+        self.terms.iter_mut().all(|term| match term {
+            Term::Text(pattern, score) => {
+                *score = if extra.is_empty() {
+                    None
+                } else {
+                    self.matcher.fuzzy_match(extra, pattern)
+                };
+                true
+            }
+            Term::Vault(name) => contains(vault, name),
+            Term::Environment(name) => env.eq_ignore_ascii_case(name),
+            Term::Subscription(name) => {
+                contains(subscription, name) || contains(subscription_id, name)
+            }
+            Term::Invalid => false,
+            _ => true,
+        })
+    }
+
+    /// Score a row in a matching scope. Only fuzzy terms affect ordering.
+    pub fn score(
+        &self,
+        label: &str,
         metadata: Option<&Metadata>,
+        vault_tags: Option<&BTreeMap<String, String>>,
     ) -> Option<i64> {
         let mut score = 0;
         for &term in &self.terms {
             let matched = match term {
-                Term::Text(pattern) => {
-                    score += self.matcher.fuzzy_match(label, pattern)?;
+                Term::Text(pattern, extra) => {
+                    score += self.matcher.fuzzy_match(label, pattern).max(extra)?;
                     continue;
                 }
-                Term::Vault(name) => contains(vault, name),
-                Term::Environment(name) => env.eq_ignore_ascii_case(name),
-                Term::Subscription(name) => contains(subscription, name),
+                Term::Vault(_) | Term::Environment(_) | Term::Subscription(_) => continue,
                 Term::Enabled(enabled) => metadata?.enabled == enabled,
                 Term::Expired => metadata?.expires? <= self.now,
                 Term::Pending => metadata?.not_before? > self.now,
                 Term::Expires(window) => expires_within(metadata?.expires?, self.now, window),
-                Term::Tag(key, expected) => metadata?.tags.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case(key)
-                        && expected.is_none_or(|s| v.eq_ignore_ascii_case(s))
-                }),
+                Term::Tag(key, expected) => vault_tags
+                    .or_else(|| metadata.map(|m| &m.tags))?
+                    .iter()
+                    .any(|(k, v)| {
+                        k.eq_ignore_ascii_case(key)
+                            && expected.is_none_or(|s| v.eq_ignore_ascii_case(s))
+                    }),
                 Term::Invalid => false,
             };
             if !matched {
@@ -141,23 +181,16 @@ fn health_at<'a>(items: impl Iterator<Item = &'a Metadata>, now: OffsetDateTime)
     )
 }
 
-pub fn status(meta: &Metadata) -> String {
-    status_at(meta, OffsetDateTime::now_utc())
-}
-
-fn status_at(meta: &Metadata, now: OffsetDateTime) -> String {
+pub fn status_at(meta: &Metadata, now: OffsetDateTime) -> &'static str {
     if !meta.enabled {
-        return "disabled".into();
+        "disabled"
+    } else if meta.expires.is_some_and(|date| date <= now) {
+        "expired"
+    } else if meta.not_before.is_some_and(|date| date > now) {
+        "pending"
+    } else {
+        "enabled"
     }
-    if meta.expires.is_some_and(|date| date <= now) {
-        return "expired".into();
-    }
-    if meta.not_before.is_some_and(|date| date > now) {
-        return "pending".into();
-    }
-    meta.expires
-        .map(|date| short_duration(date - now))
-        .unwrap_or_default()
 }
 
 fn short_duration(duration: Duration) -> String {
@@ -231,14 +264,38 @@ mod tests {
     fn matches(input: &str, meta: Option<&Metadata>) -> bool {
         let mut query = Query::new(input);
         query.now = NOW;
-        query
-            .score("api-key", "kv-east", "Prod", "Finance EU", meta)
-            .is_some()
+        query.scope("kv-east", "Prod", "Finance EU", "", "")
+            && query.score("api-key", meta, None).is_some()
+    }
+
+    #[test]
+    fn fuzzy_terms_do_not_bridge_fields_or_match_a_vault_label() {
+        let matches = |input: &str, extra: &str, name: &str| {
+            let mut query = Query::new(input);
+            query.scope("billing-dev", "production", "Production", "ab-123", extra)
+                && query.score(name, None, None).is_some()
+        };
+        assert!(!matches("billing prod", "", "billing-dev"));
+        assert!(matches("billing env:production sub:123", "", "billing-dev"));
+        assert!(!matches("env:prod", "", "billing-dev"));
+        assert!(matches("billing redis", "billing-dev", "redis-key"));
+        assert!(!matches("billredis", "billing-dev", "redis-key"));
+    }
+
+    #[test]
+    fn tag_filters_use_the_tags_of_the_listed_resource() {
+        let tags = [("team".into(), "billing".into())].into();
+        let query = Query::new("tag:team=Billing");
+        assert!(query.score("vault", None, Some(&tags)).is_some());
+        assert_eq!(
+            query.score("secret", Some(&Metadata::default()), None),
+            None
+        );
     }
 
     #[test]
     fn fuzzy_terms_are_independent_and_all_required() {
-        let score = |input: &str, label: &str| Query::new(input).score(label, "", "", "", None);
+        let score = |input: &str, label: &str| Query::new(input).score(label, None, None);
         assert_eq!(score("  ", "api-key"), Some(0));
         let direct = score("KEY aPi", "api-key").unwrap();
         assert!(direct > score("KEY aPi", "a-p-i-k-e-y").unwrap());
@@ -292,10 +349,10 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        assert!(status(&meta).is_empty());
+        assert_eq!(status_at(&meta, NOW), "enabled");
         meta.expires = Some(NOW + Duration::days(7));
         meta.not_before = Some(NOW);
-        assert_eq!(status_at(&meta, NOW), "7d");
+        assert_eq!(status_at(&meta, NOW), "enabled");
         assert!(!matches("is:pending", Some(&meta)));
         meta.not_before = Some(NOW + Duration::hours(2));
         assert!(matches("is:pending", Some(&meta)));

@@ -11,6 +11,7 @@ use crate::{azure, clipboard, config::Config, editor, history};
 pub struct Launch {
     pub vault: Option<String>,
     pub query: Option<String>,
+    pub index: bool,
     pub debug: bool,
     pub config: Config,
 }
@@ -37,8 +38,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open interactive search across vaults, indexing names without reading values
-    Search { query: String },
+    /// Search this session's completed vault lists in the TUI
+    Search {
+        /// List secret names and metadata across discovered vaults, without reading values
+        #[arg(long)]
+        index: bool,
+        query: String,
+    },
     /// Copy the latest value to the clipboard without displaying it
     Copy {
         #[arg(value_name = "VAULT/SECRET")]
@@ -97,17 +103,19 @@ impl Args {
                 return Ok(Some(Launch {
                     vault: self.vault,
                     query: None,
+                    index: false,
                     debug: self.debug,
                     config,
                 }));
             }
-            Some(Command::Search { query }) => {
+            Some(Command::Search { query, index }) => {
                 if query.trim().is_empty() || query.chars().any(char::is_control) {
                     return Err("Supply a nonempty, single-line search query".into());
                 }
                 return Ok(Some(Launch {
                     vault: None,
                     query: Some(query),
+                    index,
                     debug: self.debug,
                     config,
                 }));
@@ -240,7 +248,7 @@ async fn doctor(limit: usize) -> Result<(), String> {
         credential.user.escape_debug(),
         credential.tenant.escape_debug()
     );
-    let discovery = azure::discover(credential.as_ref(), limit, |_, _| {})
+    let discovery = azure::discover(credential.as_ref(), limit, |_| {}, |_, _| {})
         .await
         .map_err(|error| format!("ARM discovery failed: {error}"))?;
     println!(
@@ -264,7 +272,26 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn search_opens_read_only_picker_without_losing_the_query() {
+    async fn search_requires_explicit_consent_to_index() {
+        let plain = Args::try_parse_from(["akv", "search", "redis"])
+            .unwrap()
+            .execute(Config::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let explicit = Args::try_parse_from(["akv", "search", "--index", "redis"])
+            .unwrap()
+            .execute(Config::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!plain.index && explicit.index);
+        assert_eq!(plain.query.as_deref(), Some("redis"));
+        assert_eq!(explicit.query, plain.query);
+    }
+
+    #[tokio::test]
+    async fn search_opens_read_only_results_without_losing_the_query() {
         let args =
             Args::try_parse_from(["akv", "--debug", "search", "prod db", "--read-only"]).unwrap();
         let launch = args.execute(Config::default()).await.unwrap().unwrap();
@@ -280,7 +307,7 @@ mod tests {
         let args = Args::try_parse_from(["akv", "--vault", "kv-team"]).unwrap();
         let launch = args.execute(config).await.unwrap().unwrap();
         assert_eq!(launch.vault.as_deref(), Some("kv-team"));
-        assert!(launch.query.is_none() && launch.config.security.read_only);
+        assert!(!launch.index && launch.query.is_none() && launch.config.security.read_only);
     }
 
     #[tokio::test]
