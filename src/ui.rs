@@ -624,8 +624,8 @@ fn draw_table(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     if count == 0 {
         if resource == Resource::Vaults && app.show_startup_art() && body.height >= 6 {
             f.render_widget(
-                Paragraph::new(STARTUP_ART).fg(CYAN).bold().centered(),
-                Rect::new(body.x, body.y + (body.height - 6) / 2, body.width, 6),
+                Paragraph::new(STARTUP_ART).fg(CYAN).bold(),
+                body.centered(Constraint::Length(32), Constraint::Length(6)),
             );
             return;
         }
@@ -1059,6 +1059,20 @@ mod tests {
             app.apply_event(event, |_| panic!("list wrote clipboard"));
         }
         app
+    }
+
+    #[test]
+    fn startup_art_keeps_the_k_aligned_when_centered() {
+        let mut app = App::new();
+        app.begin_discovery();
+        for (width, height, column) in [(58, 17, 24), (80, 24, 35)] {
+            let display = frame(&mut app, width, height);
+            let stem: Vec<_> = display
+                .lines()
+                .filter_map(|row| row.split_once('│')?.1.find("888"))
+                .collect();
+            assert_eq!(stem, [column; 6], "{display}");
+        }
     }
 
     #[test]
