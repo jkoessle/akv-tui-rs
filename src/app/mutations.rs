@@ -1,5 +1,9 @@
-use super::*;
-use crate::editor;
+use super::App;
+use crate::{
+    editor,
+    model::{AddInputMode, Modal, Request, Vault},
+};
+use crossterm::event::{KeyCode, KeyModifiers};
 
 pub enum Write {
     Set {
@@ -64,9 +68,47 @@ impl App {
             true
         }
     }
+
+    fn writable_secret(&self, vault: &Vault, existing: Option<&String>) -> bool {
+        self.writable_list(vault)
+            && existing.is_none_or(|name| {
+                self.vault_secret_cache[&vault.1]
+                    .secrets
+                    .binary_search(name)
+                    .is_ok()
+            })
+    }
+
+    fn check_write(&mut self, current: bool) -> bool {
+        if !self.may_write() {
+            return false;
+        }
+        if !current {
+            self.message =
+                Some("Refresh the vault and select the target again before writing".into());
+        }
+        current
+    }
+
+    pub fn may_write_target(&mut self, write: &Write) -> bool {
+        let current = match write {
+            Write::Set {
+                vault,
+                expected: None,
+                ..
+            } => self.writable_secret(vault, None),
+            Write::Set { vault, name, .. } | Write::Delete { vault, name } => {
+                self.writable_secret(vault, Some(name))
+            }
+            // Versions and deleted secrets can be opened without a cached active list.
+            Write::Restore { vault, .. } | Write::Recover { vault, .. } => !self.stale_list(vault),
+        };
+        self.check_write(current)
+    }
+
     pub fn begin_write(&mut self, vault: Vault) -> Request {
         self.invalidate_list(&vault);
-        self.action = None;
+        self.cancel_action();
         let request = Request {
             id: self.request_id(),
             vault,
@@ -94,7 +136,7 @@ impl App {
         }
     }
     pub fn submit(&mut self) -> Option<Write> {
-        match &self.modal {
+        let current = match &self.modal {
             Some(Modal::Add { name, .. }) if !editor::valid_name(name) => {
                 self.message = Some("Name: 1–127 letters, digits or hyphens".into());
                 return None;
@@ -103,10 +145,11 @@ impl App {
                 self.message = Some("Enter a value first".into());
                 return None;
             }
-            Some(Modal::Add { .. } | Modal::Edit { .. }) => {}
+            Some(Modal::Add { vault, .. }) => self.writable_secret(vault, None),
+            Some(Modal::Edit { vault, name, .. }) => self.writable_secret(vault, Some(name)),
             _ => return None,
-        }
-        if !self.may_write() {
+        };
+        if !self.check_write(current) {
             return None;
         }
         match self.modal.take()? {
@@ -134,15 +177,14 @@ impl App {
         }
     }
     pub fn confirm(&mut self, write: Write) -> Option<Write> {
-        if !self.may_write() {
+        if !self.may_write_target(&write) {
             return None;
         }
-        let protected = self.config.protected(&write.target().0.0);
+        let protected = self.classification(write.target().0).protected;
         match write {
-            Write::Delete { vault, name } if !protected && self.config.security.confirm_deletes => {
+            Write::Delete { vault, name } if !protected => {
                 self.open_modal(Modal::ConfirmDelete { vault, name })
             }
-            Write::Delete { .. } if !protected => return Some(write),
             Write::Set { ref expected, .. }
                 if !protected && (expected.is_none() || !self.config.security.confirm_updates) =>
             {
@@ -156,22 +198,12 @@ impl App {
 
 pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
     if code == KeyCode::Esc {
-        if matches!(
-            app.modal,
-            Some(Modal::Picker(Picker {
-                scope: Scope::Global,
-                ..
-            }))
-        ) {
-            app.cancel_background();
-        }
         app.modal = None;
-        app.action = None;
+        app.cancel_action();
         return None;
     }
     match app.modal.as_mut()? {
         Modal::Help if code == KeyCode::Char('?') => app.modal = None,
-        Modal::Picker(_) => app.picker_key(code),
         Modal::Add { input_mode, .. } if code == KeyCode::Tab => {
             *input_mode = if *input_mode == AddInputMode::Name {
                 AddInputMode::Value
@@ -207,52 +239,200 @@ pub fn handle_modal_key(app: &mut App, code: KeyCode) -> Option<Write> {
         Modal::ConfirmDelete { .. } | Modal::Confirm { .. }
             if matches!(code, KeyCode::Char('y' | 'Y')) =>
         {
-            return match app.modal.take()? {
-                Modal::ConfirmDelete { vault, name } => Some(Write::Delete { vault, name }),
-                Modal::Confirm { write, .. } => Some(write),
+            let (write, protected) = match app.modal.take()? {
+                Modal::ConfirmDelete { vault, name } => (Write::Delete { vault, name }, false),
+                Modal::Confirm { write, protected } => (write, protected),
                 _ => unreachable!(),
             };
+            if !app.may_write_target(&write) {
+                return None;
+            }
+            if !protected && app.classification(write.target().0).protected {
+                app.open_modal(Modal::Confirm {
+                    write,
+                    protected: true,
+                });
+                return None;
+            }
+            return Some(write);
         }
         Modal::Details { offset, .. } => match code {
             KeyCode::Down => *offset = offset.saturating_add(1),
             KeyCode::Up => *offset = offset.saturating_sub(1),
             _ => {}
         },
-        Modal::History {
-            versions, state, ..
-        } if matches!(code, KeyCode::Up | KeyCode::Down) => {
-            move_selection(state, versions.len(), code == KeyCode::Down)
-        }
-        Modal::Deleted { names, state, .. } if matches!(code, KeyCode::Up | KeyCode::Down) => {
-            move_selection(state, names.len(), code == KeyCode::Down)
-        }
-        Modal::History {
-            vault,
-            name,
-            versions,
-            state,
-        } if code == KeyCode::Char('r') => {
-            let version = versions.get(state.selected()?)?.id.clone();
-            let write = Write::Restore {
-                vault: vault.clone(),
-                name: name.clone(),
-                version,
-                expected: versions.first()?.id.clone(),
-            };
-            return app.confirm(write);
-        }
-        Modal::Deleted {
-            vault,
-            names,
-            state,
-        } if code == KeyCode::Char('r') => {
-            let write = Write::Recover {
-                vault: vault.clone(),
-                name: names.get(state.selected()?)?.clone(),
-            };
-            return app.confirm(write);
-        }
         _ => {}
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppEvent, Discovery};
+
+    fn no_copy(_: String) -> Result<(), String> {
+        panic!("unexpected clipboard write");
+    }
+
+    fn discovered(protected: bool) -> (App, Vault) {
+        let mut app = App::new();
+        if protected {
+            app.config = toml::from_str("[[vaults]]\nname = 'qa'\nprotected = true").unwrap();
+        }
+        let vault: Vault = ("qa".into(), "https://qa.example".into());
+        let id = app.begin_discovery();
+        app.apply_event(
+            AppEvent::Progress(id, vec![(vault.clone(), Default::default())]),
+            no_copy,
+        );
+        app.apply_event(
+            AppEvent::Discovery(
+                id,
+                Ok(Discovery {
+                    vaults: vec![vault.clone()],
+                    failed_subscriptions: 0,
+                }),
+            ),
+            no_copy,
+        );
+        (app, vault)
+    }
+
+    fn load(app: &mut App, vault: &Vault, name: &str) {
+        let request = app.begin_list(vault.clone());
+        app.apply_event(
+            AppEvent::ListBatch(request.clone(), vec![name.into()]),
+            no_copy,
+        );
+        app.apply_event(AppEvent::ListFinished(request, Ok(())), no_copy);
+    }
+
+    fn writable(protected: bool) -> (App, Vault) {
+        let (mut app, vault) = discovered(protected);
+        app.enter_vault(vault.clone());
+        load(&mut app, &vault, "api");
+        (app, vault)
+    }
+
+    #[test]
+    fn ordinary_delete_requires_confirmation() {
+        let (mut app, vault) = writable(false);
+        assert!(
+            app.confirm(Write::Delete {
+                vault: vault.clone(),
+                name: "api".into()
+            })
+            .is_none()
+        );
+        assert!(matches!(app.modal, Some(Modal::ConfirmDelete { .. })));
+        assert!(handle_modal_key(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(handle_modal_key(&mut app, KeyCode::Char('y')),
+            Some(Write::Delete {vault: target, name}) if target == vault && name == "api"));
+    }
+
+    #[test]
+    fn protected_delete_requires_uppercase_confirmation() {
+        let (mut app, vault) = writable(true);
+        assert!(
+            app.confirm(Write::Delete {
+                vault,
+                name: "api".into()
+            })
+            .is_none()
+        );
+        assert!(handle_modal_key(&mut app, KeyCode::Char('y')).is_none());
+        assert!(matches!(
+            handle_modal_key(&mut app, KeyCode::Char('Y')),
+            Some(Write::Delete { .. })
+        ));
+    }
+
+    #[test]
+    fn stale_or_disappeared_target_cannot_be_confirmed() {
+        for protected in [false, true] {
+            for stale in [false, true] {
+                let (mut app, vault) = writable(protected);
+                assert!(
+                    app.confirm(Write::Delete {
+                        vault: vault.clone(),
+                        name: "api".into()
+                    })
+                    .is_none()
+                );
+                assert!(app.modal.is_some());
+                if stale {
+                    app.invalidate_list(&vault);
+                } else {
+                    load(&mut app, &vault, "other");
+                }
+                assert!(handle_modal_key(&mut app, KeyCode::Char('Y')).is_none());
+                assert!(app.modal.is_none());
+                assert!(
+                    app.confirm(Write::Delete {
+                        vault,
+                        name: "api".into()
+                    })
+                    .is_none()
+                );
+                assert!(app.modal.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn stale_list_blocks_editor_submission_before_consuming_the_value() {
+        let (mut app, vault) = writable(false);
+        for editor in [
+            Modal::Add {
+                vault: vault.clone(),
+                name: "new".into(),
+                value: "dummy".into(),
+                reveal: false,
+                input_mode: AddInputMode::Value,
+            },
+            Modal::Edit {
+                vault: vault.clone(),
+                name: "api".into(),
+                value: "dummy".into(),
+                reveal: false,
+                version: "v1".into(),
+            },
+        ] {
+            app.open_modal(editor);
+            app.invalidate_list(&vault);
+            assert!(app.submit().is_none());
+            assert!(app.modal.is_some());
+            load(&mut app, &vault, "api");
+            assert!(matches!(app.submit(), Some(Write::Set { value, .. }) if *value == "dummy"));
+        }
+    }
+
+    #[test]
+    fn history_writes_allow_missing_but_not_stale_lists() {
+        let (mut app, vault) = discovered(false);
+        let restore = || Write::Restore {
+            vault: vault.clone(),
+            name: "api".into(),
+            version: "v1".into(),
+            expected: "v2".into(),
+        };
+        let recover = || Write::Recover {
+            vault: vault.clone(),
+            name: "old".into(),
+        };
+        for write in [restore(), recover()] {
+            assert!(app.confirm(write).is_none());
+            assert!(handle_modal_key(&mut app, KeyCode::Char('y')).is_some());
+        }
+        app.enter_vault(vault.clone());
+        for write in [restore(), recover()] {
+            load(&mut app, &vault, "api");
+            assert!(app.confirm(write).is_none());
+            assert!(app.modal.is_some());
+            app.invalidate_list(&vault);
+            assert!(handle_modal_key(&mut app, KeyCode::Char('Y')).is_none());
+            assert!(app.modal.is_none());
+        }
+    }
 }
