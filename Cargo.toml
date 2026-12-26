@@ -3,12 +3,12 @@ name = "akv-tui-rs"
 version = "1.1.0"
 edition = "2024"
 rust-version = "1.90"
-description = "A fast, intuitive terminal user interface (TUI) for managing Azure Key Vault secrets with fuzzy search, clipboard integration, and cross-platform support"
+description = "Azure Key Vault TUI and CLI for searching secrets across vaults and subscriptions, copying values to the clipboard, and browsing version history"
 license = "Apache-2.0"
 repository = "https://github.com/jkoessle/akv-tui-rs"
 homepage = "https://github.com/jkoessle/akv-tui-rs"
-documentation = "https://github.com/jkoessle/akv-tui-rs"
-keywords = ["azure", "keyvault", "tui", "terminal", "secrets"]
+documentation = "https://jkoessle.github.io/akv-tui-rs/"
+keywords = ["azure", "azure-key-vault", "tui", "cli", "secrets"]
 categories = ["command-line-utilities"]
 
 [[bin]]

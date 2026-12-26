@@ -1,0 +1,33 @@
+[project]
+site_name = "akv docs"
+site_url = "https://jkoessle.github.io/akv-tui-rs/"
+site_description = "Search and manage Azure Key Vault secrets across subscriptions with akv, a Rust terminal UI and CLI."
+repo_url = "https://github.com/jkoessle/akv-tui-rs"
+repo_name = "jkoessle/akv-tui-rs"
+nav = [
+  { "Get started" = "index.md" },
+  { "Search across vaults" = "search.md" },
+  { "Copy secrets" = "copy.md" },
+  { "Compare tools" = "compare.md" },
+  { "Architecture" = "ARCHITECTURE.md" },
+]
+
+[project.theme]
+font = false
+logo = "terminal.svg"
+favicon = "terminal.svg"
+features = ["content.code.copy", "navigation.footer", "navigation.top"]
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "teal"
+accent = "cyan"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "teal"
+accent = "teal"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"

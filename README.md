@@ -1,11 +1,20 @@
-![akv-tui](assets/banner.png)
+# akv — Azure Key Vault TUI and CLI
 
 [![Release](https://github.com/jkoessle/akv-tui-rs/actions/workflows/release.yml/badge.svg)](https://github.com/jkoessle/akv-tui-rs/actions/workflows/release.yml)
 [![Crate](https://img.shields.io/crates/v/akv-tui-rs.svg)](https://crates.io/crates/akv-tui-rs)
 [![Downloads](https://img.shields.io/crates/d/akv-tui-rs.svg)](https://crates.io/crates/akv-tui-rs)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-Find, copy and rotate Azure Key Vault secrets without leaving your terminal.
+Search Azure Key Vault secrets across vaults and subscriptions without leaving your terminal. `akv` is a keyboard-driven terminal UI and CLI written in Rust. It uses your Azure CLI login and needs no vault inventory.
+
+- Find secrets by name, tag or expiry without fetching their values.
+- Copy a value to the clipboard without printing it to stdout.
+- Browse versions, restore an older value as a new version or recover a soft-deleted secret.
+- Start in read-only mode or require stronger confirmation for writes to production vaults.
+
+[Documentation](https://jkoessle.github.io/akv-tui-rs/) · [Search across vaults](docs/search.md) · [Copy a secret](docs/copy.md) · [Compare with Azure CLI and the portal](docs/compare.md)
+
+![Browsing Azure Key Vaults and searching for secrets with synthetic data](assets/demo.gif)
 
 ## Install
 
@@ -34,8 +43,6 @@ akv --read-only
 3. Press `/`, type part of a secret name and press `Enter` to focus the results. Use `d` to inspect metadata and tags, then `Esc` to close the details.
 4. Check the selected name and vault. Press `c` to copy the latest value. **Read-only mode allows copying** but blocks Key Vault writes. To copy an older version, press `Enter` on a secret, select the version and press `c`.
 5. Press `v` to return to the vault list. Type `:gs redis` and press `Enter` to search completed lists. To include other discovered vaults, press `Ctrl+G`. This can make many Azure requests. Press `Esc` while browsing to stop the scan; completed lists remain available.
-
-![Browsing vaults and searching for secrets with synthetic data](assets/demo.gif)
 
 ## Find a secret
 
