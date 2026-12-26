@@ -1,3 +1,7 @@
+---
+description: How akv uses Azure CLI authentication, discovers vaults, indexes metadata in memory and handles secret values and writes.
+---
+
 # Architecture
 
 `akv` is a Rust binary with an interactive terminal and read-only commands. Both use the Azure CLI identity, Azure Resource Manager (ARM) for discovery and the Azure Key Vault SDK for data-plane operations. It targets public Azure.
@@ -41,4 +45,4 @@
 
 The version check and Set Secret are separate requests, not a transaction. Mutation clients disable automatic SDK retries. A lost response can mean a change succeeded; refresh before retrying. Error messages avoid raw service bodies, which may contain values.
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for offline fixtures, verification and demo capture.
+See [CONTRIBUTING.md](https://github.com/jkoessle/akv-tui-rs/blob/main/CONTRIBUTING.md) for offline fixtures, verification and demo capture.

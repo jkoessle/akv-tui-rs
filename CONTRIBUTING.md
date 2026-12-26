@@ -4,12 +4,12 @@ Please be respectful and constructive. For bugs, include reproduction steps, the
 
 ## Development
 
-Use stable Rust (1.90 or later). Start a feature branch from `develop` and target `develop` with your pull request. Keep changes in focused commits. Release automation runs on `main`, not on feature branches.
+Use stable Rust (1.90 or later). Start a feature branch from `main` and target `main` with your pull request. Keep changes in focused commits. Release-plz runs on pushes to `main` and prepares a separate release PR for version and changelog changes.
 
 ```sh
 git clone https://github.com/jkoessle/akv-tui-rs.git
 cd akv-tui-rs
-git switch develop
+git switch -c feature/my-change
 cargo build --locked
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -34,6 +34,17 @@ cargo test --release --locked --bin akv navigation_checks::local_latency -- --ig
 - The latency check measures local input through completed drawing at 130×33 with 1,000 vaults and 50,000 synthetic secrets. Report the machine, sample count, first-frame time and p95 timings separately from Azure latency.
 
 For optional live checks, use a development tenant, `az login` and `cargo run --locked -- --read-only`. Read-only mode still allows copying. `cargo run --locked -- doctor` checks authentication, discovery and clipboard initialization. Keep `--debug` diagnostics in `azure_tui.log` free of account and resource identifiers, tags, queries, raw responses and secret values.
+
+## Documentation
+
+Edit the Markdown in `docs/` and add new pages to `nav` in `zensical.toml`. Use synthetic names in examples. With [uv](https://docs.astral.sh/uv/) installed, preview the site locally or run the same strict build as CI:
+
+```sh
+uvx zensical@0.1.8 serve
+uvx zensical@0.1.8 build --clean --strict
+```
+
+For the first deployment, a maintainer must select **Settings → Pages → Build and deployment → Source → GitHub Actions**. The Documentation workflow checks documentation PRs and publishes changes from `main` to `https://jkoessle.github.io/akv-tui-rs/`. To redeploy, run the workflow manually on `main`. Publishing docs does not require a crate release.
 
 ## Demo assets
 
