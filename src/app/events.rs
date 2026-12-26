@@ -134,51 +134,45 @@ impl App {
                 }
                 self.reconcile_rows();
             }
-            AppEvent::Versions(r, name, result) if self.owns_action(&r) => {
-                self.cancel_action();
-                match result {
-                    Ok(versions)
-                        if self
-                            .history_key
-                            .as_ref()
-                            .is_some_and(|(uri, key)| uri == &r.vault.1 && key == &name) =>
-                    {
-                        self.versions = versions;
-                        self.message = None;
-                        self.reconcile_rows();
-                    }
-                    Ok(versions) => {
-                        self.histories
-                            .insert((r.vault.1.clone(), name.clone()), versions);
-                        self.navigate(View {
-                            resource: Resource::Versions,
-                            vault: Some(r.vault),
-                            secret: Some(name),
-                            ..Default::default()
-                        });
-                    }
-                    Err(e) => self.message = Some(e),
+            AppEvent::Versions(r, name, result) if self.finish_history(&r) => match result {
+                Ok(versions)
+                    if self
+                        .history_key
+                        .as_ref()
+                        .is_some_and(|(uri, key)| uri == &r.vault.1 && key == &name) =>
+                {
+                    self.versions = versions;
+                    self.message = None;
+                    self.reconcile_rows();
                 }
-            }
-            AppEvent::Deleted(r, result) if self.owns_action(&r) => {
-                self.cancel_action();
-                match result {
-                    Ok(names) if self.deleted_key.as_ref() == Some(&r.vault.1) => {
-                        self.deleted = names;
-                        self.message = None;
-                        self.reconcile_rows();
-                    }
-                    Ok(names) => {
-                        self.deleted_lists.insert(r.vault.1.clone(), names);
-                        self.navigate(View {
-                            resource: Resource::Deleted,
-                            vault: Some(r.vault),
-                            ..Default::default()
-                        });
-                    }
-                    Err(e) => self.message = Some(e),
+                Ok(versions) => {
+                    self.histories
+                        .insert((r.vault.1.clone(), name.clone()), versions);
+                    self.navigate(View {
+                        resource: Resource::Versions,
+                        vault: Some(r.vault),
+                        secret: Some(name),
+                        ..Default::default()
+                    });
                 }
-            }
+                Err(e) => self.message = Some(e),
+            },
+            AppEvent::Deleted(r, result) if self.finish_history(&r) => match result {
+                Ok(names) if self.deleted_key.as_ref() == Some(&r.vault.1) => {
+                    self.deleted = names;
+                    self.message = None;
+                    self.reconcile_rows();
+                }
+                Ok(names) => {
+                    self.deleted_lists.insert(r.vault.1.clone(), names);
+                    self.navigate(View {
+                        resource: Resource::Deleted,
+                        vault: Some(r.vault),
+                        ..Default::default()
+                    });
+                }
+                Err(e) => self.message = Some(e),
+            },
             AppEvent::Copied(r, name, result) if self.owns_action(&r) => {
                 self.cancel_action();
                 self.message = Some(match result.and_then(clipboard) {

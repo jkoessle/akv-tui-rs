@@ -2,7 +2,7 @@ use crate::session::Session;
 use crate::{
     app::{App, Write},
     azure, history,
-    model::{AppEvent, Vault},
+    model::{AppEvent, Request, Vault},
 };
 use azure_core::http::{ClientOptions, RetryOptions};
 use azure_security_keyvault_secrets::{SecretClient, SecretClientOptions};
@@ -217,21 +217,35 @@ impl Service {
     pub fn history(&self, app: &mut App, vault: Vault, name: Option<String>) {
         let request = app.begin_action(vault);
         app.message = Some("Loading metadata…".into());
+        app.action_task = Some(self.load_history(app, request, name));
+    }
+
+    // Refresh belongs to the table, not to the row used to initiate the write.
+    pub fn refresh_history(&self, app: &mut App, vault: Vault) {
+        let id = app.request_id();
+        let task = self.load_history(app, Request { id, vault }, app.view().secret.clone());
+        app.history_refresh = Some((id, task));
+    }
+
+    fn load_history(
+        &self,
+        app: &App,
+        request: Request,
+        name: Option<String>,
+    ) -> tokio::task::AbortHandle {
         let operation = self.operation(app);
         let client = operation.client(&request.vault, false);
-        app.action_task = Some(
-            tokio::spawn(async move {
-                let event = if let Some(name) = name {
-                    let versions = async { history::versions(&client?, &name).await }.await;
-                    AppEvent::Versions(request, name, versions)
-                } else {
-                    let names = async { history::deleted(&client?).await }.await;
-                    AppEvent::Deleted(request, names)
-                };
-                operation.send(event);
-            })
-            .abort_handle(),
-        );
+        tokio::spawn(async move {
+            let event = if let Some(name) = name {
+                let versions = async { history::versions(&client?, &name).await }.await;
+                AppEvent::Versions(request, name, versions)
+            } else {
+                let names = async { history::deleted(&client?).await }.await;
+                AppEvent::Deleted(request, names)
+            };
+            operation.send(event);
+        })
+        .abort_handle()
     }
 
     pub fn write(&self, app: &mut App, write: Write) {

@@ -207,7 +207,7 @@ fn apply_service_event(
                 app.view().resource,
                 app::Resource::Versions | app::Resource::Deleted
             ) {
-                service.history(app, vault.clone(), app.view().secret.clone());
+                service.refresh_history(app, vault.clone());
             }
             service.list(app, vault);
             true
