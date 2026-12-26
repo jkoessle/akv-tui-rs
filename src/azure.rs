@@ -12,7 +12,8 @@ use time::OffsetDateTime;
 use tokio::{process::Command, sync::mpsc::UnboundedSender, time::timeout};
 
 use crate::history::describe;
-use crate::model::{AppEvent, Discovery, Request, Vault};
+use crate::model::{AppEvent, Discovery, Request, Vault, VaultFacts};
+use crate::session::Session;
 
 const ARM: &str = "https://management.azure.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,9 +71,48 @@ pub fn valid_vault_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn valid_subscription_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty() && !label.contains(char::is_control)
+}
+
+fn vault_scope<'a>(id: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let mut segments = id.strip_prefix('/')?.split('/');
+    if !segments.next()?.eq_ignore_ascii_case("subscriptions") {
+        return None;
+    }
+    let subscription = segments.next()?;
+    if !valid_subscription_id(subscription)
+        || !segments.next()?.eq_ignore_ascii_case("resourceGroups")
+    {
+        return None;
+    }
+    let group = segments.next()?;
+    if !(1..=90).contains(&group.chars().count())
+        || group.ends_with('.')
+        || !group
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '(' | ')'))
+        || !segments.next()?.eq_ignore_ascii_case("providers")
+        || !segments.next()?.eq_ignore_ascii_case("Microsoft.KeyVault")
+        || !segments.next()?.eq_ignore_ascii_case("vaults")
+        || !segments.next()?.eq_ignore_ascii_case(name)
+        || segments.next().is_some()
+    {
+        return None;
+    }
+    Some((subscription, group))
+}
+
 #[derive(Deserialize)]
 struct VaultResource {
     name: String,
+    id: Option<String>,
+    location: Option<String>,
+    tags: Option<BTreeMap<String, String>>,
     properties: Option<VaultProperties>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -85,7 +125,10 @@ struct VaultProperties {
 }
 
 impl VaultResource {
-    fn into_vault(self, from_cli: bool) -> Result<Vault, String> {
+    fn into_vault(
+        self,
+        subscription: Option<&Subscription>,
+    ) -> Result<(Vault, VaultFacts), String> {
         if !valid_vault_name(&self.name) {
             return Err("Azure returned an invalid vault name.".into());
         }
@@ -95,7 +138,7 @@ impl VaultResource {
             if !uri.eq_ignore_ascii_case(expected.trim_end_matches('/')) {
                 return Err("Azure returned an untrusted Key Vault URI.".into());
             }
-        } else if !from_cli
+        } else if subscription.is_some()
             || !self
                 .kind
                 .as_deref()
@@ -104,43 +147,62 @@ impl VaultResource {
             // Only `az keyvault list` returns generic ARM resources with no properties.
             return Err("Azure returned a vault without a URI.".into());
         }
-        Ok((self.name, expected))
+        let scope = self
+            .id
+            .as_deref()
+            .and_then(|id| vault_scope(id, &self.name))
+            .filter(|(id, _)| subscription.is_none_or(|sub| sub.id.eq_ignore_ascii_case(id)));
+        let facts = VaultFacts {
+            subscription_id: subscription
+                .map(|sub| sub.id.clone())
+                .or_else(|| scope.map(|(id, _)| id.to_owned())),
+            subscription_label: subscription.and_then(|sub| sub.display_name.clone()),
+            resource_group: scope.map(|(_, group)| group.to_owned()),
+            location: self.location.filter(|label| valid_label(label)),
+            tags: self.tags,
+        };
+        Ok(((self.name, expected), facts))
     }
 }
 
-fn cli_vaults(body: &[u8]) -> Result<Vec<Vault>, String> {
+fn cli_vaults(body: &[u8]) -> Result<Vec<(Vault, VaultFacts)>, String> {
     let resources: Vec<VaultResource> =
         serde_json::from_slice(body).map_err(|_| "Azure CLI returned an invalid vault list.")?;
     resources
         .into_iter()
-        .map(|resource| resource.into_vault(true))
+        .map(|resource| resource.into_vault(None))
         .collect()
 }
 
 pub async fn discover(
-    credential: &dyn TokenCredential,
+    session: &Session,
     limit: usize,
-    mut progress: impl FnMut(Vec<Vault>, String),
+    mut progress: impl FnMut(Vec<(Vault, VaultFacts)>),
+    empty_subscription: impl FnMut(String, Option<String>),
 ) -> Result<Discovery, String> {
     let token = timeout(
         REQUEST_TIMEOUT,
-        credential.get_token(&["https://management.azure.com/.default"], None),
+        session.get_token(&["https://management.azure.com/.default"], None),
     )
     .await
     .map_err(|_| format!("Azure authentication timed out. {LOGIN}"))?
     .map_err(|error| format!("Azure authentication failed. {LOGIN} {}", describe(&error)))?;
     let arm = Arm::new(token.token.secret(), ARM)?;
-    let mut discovery = arm.discover(limit, &mut progress).await?;
+    let mut discovery = arm
+        .discover(limit, &mut progress, empty_subscription)
+        .await?;
     if discovery.failed_subscriptions == 0 && discovery.vaults.is_empty() {
-        let body = az(&["keyvault", "list", "--resource-type", "vault"]).await?;
-        discovery.vaults = cli_vaults(&body)?;
-        discovery.vaults.sort_unstable();
-        discovery.vaults.dedup();
-        if !discovery.vaults.is_empty() {
-            progress(
-                discovery.vaults.clone(),
-                "Azure CLI default subscription".into(),
-            );
+        session.verify().await?;
+        let body = az(&["keyvault", "list", "--resource-type", "vault"]).await;
+        session.verify().await?;
+        let mut batch = cli_vaults(&body?)?;
+        batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        batch.dedup_by(|a, b| a.0 == b.0);
+        if !batch.is_empty() {
+            discovery
+                .vaults
+                .extend(batch.iter().map(|(vault, _)| vault.clone()));
+            progress(batch);
         }
     }
     Ok(discovery)
@@ -251,10 +313,11 @@ impl<'a> Arm<'a> {
 
     async fn list_subscription(
         &self,
-        subscription: Subscription,
-    ) -> Result<(Vec<Vault>, String), String> {
-        let id = subscription.id;
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        mut subscription: Subscription,
+    ) -> Result<(Subscription, Vec<(Vault, VaultFacts)>), String> {
+        subscription.display_name = subscription.display_name.filter(|label| valid_label(label));
+        let id = &subscription.id;
+        if !valid_subscription_id(id) {
             return Err("Azure returned an invalid subscription ID.".into());
         }
         let mut next = Some(
@@ -269,21 +332,18 @@ impl<'a> Arm<'a> {
         while let Some(url) = next {
             let page = self.page::<VaultResource>(url).await?;
             for resource in page.value {
-                vaults.push(resource.into_vault(false)?);
+                vaults.push(resource.into_vault(Some(&subscription))?);
             }
             next = self.next_page(page.next, &mut seen)?;
         }
-        let label = subscription
-            .display_name
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .unwrap_or(id);
-        Ok((vaults, label))
+        Ok((subscription, vaults))
     }
 
     async fn discover(
         &self,
         limit: usize,
-        mut progress: impl FnMut(Vec<Vault>, String),
+        mut progress: impl FnMut(Vec<(Vault, VaultFacts)>),
+        mut empty_subscription: impl FnMut(String, Option<String>),
     ) -> Result<Discovery, String> {
         let mut next = Some(
             self.base
@@ -310,9 +370,14 @@ impl<'a> Arm<'a> {
                 .buffer_unordered(limit.max(1));
             while let Some(result) = pending.next().await {
                 match result {
-                    Ok((vaults, label)) => {
-                        discovery.vaults.extend_from_slice(&vaults);
-                        progress(vaults, label);
+                    Ok((subscription, batch)) => {
+                        if batch.is_empty() {
+                            empty_subscription(subscription.id, subscription.display_name);
+                        }
+                        discovery
+                            .vaults
+                            .extend(batch.iter().map(|(vault, _)| vault.clone()));
+                        progress(batch);
                     }
                     Err(error) => {
                         discovery.failed_subscriptions += 1;
@@ -481,7 +546,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_streams_each_subscription_with_its_label_and_follows_both_pagers() {
+    async fn subscription_identity_survives_equal_labels_and_both_pagers() {
         let server = MockServer::start().await;
         page(
             "/subscriptions",
@@ -494,38 +559,116 @@ mod tests {
         .await;
         page(
             "/more-subscriptions",
-            json!({"value":[{"subscriptionId":"another"}]}),
+            json!({"value":[{"subscriptionId":"another", "displayName":"Engineering"}]}),
         )
         .mount(&server)
         .await;
         page(GOOD, json!({
-            "value":[{"name":"bravo","properties":{"vaultUri":"https://bravo.vault.azure.net/"}}],
+            "value":[{
+                "name":"bravo","properties":{"vaultUri":"https://bravo.vault.azure.net/"},
+                "id":"/subscriptions/GOOD/resourceGroups/rg-A/providers/Microsoft.KeyVault/vaults/bravo",
+                "tags":{"Team":"Billing"}, "location":"westus"
+            }],
             "nextLink":format!("{}/more-vaults",server.uri())
         })).mount(&server).await;
         page("/more-vaults",json!({
             "value":[{"name":"charlie","properties":{"vaultUri":"https://charlie.vault.azure.net/"}}]
         })).mount(&server).await;
         page("/subscriptions/another/providers/Microsoft.KeyVault/vaults",json!({
-            "value":[{"name":"alpha","properties":{"vaultUri":"https://alpha.vault.azure.net/"}}]
+            "value":[{
+                "name":"alpha","properties":{"vaultUri":"https://alpha.vault.azure.net/"},
+                "id":"/subscriptions/good/resourceGroups/wrong/providers/Microsoft.KeyVault/vaults/alpha",
+                "tags":{}
+            }]
         })).mount(&server).await;
 
-        let mut batches = BTreeMap::new();
+        let mut batches = Vec::new();
         let result = arm(&server)
-            .discover(2, |vaults, label| {
-                assert!(batches.insert(label, vaults).is_none());
-            })
+            .discover(
+                2,
+                |vaults| batches.push(vaults),
+                |_, _| panic!("nonempty subscription"),
+            )
             .await
             .unwrap();
         let alpha: Vault = ("alpha".into(), "https://alpha.vault.azure.net/".into());
         let bravo: Vault = ("bravo".into(), "https://bravo.vault.azure.net/".into());
         let charlie: Vault = ("charlie".into(), "https://charlie.vault.azure.net/".into());
-        assert_eq!(
-            result.vaults,
-            [alpha.clone(), bravo.clone(), charlie.clone()]
-        );
-        assert_eq!(batches["Engineering"], [bravo, charlie]);
-        assert_eq!(batches["another"], [alpha]);
+        assert_eq!(batches.len(), 2);
+        let [(first, left), (second, more)] = &batches[0][..] else {
+            panic!("missing vault page")
+        };
+        let [(third, right)] = &batches[1][..] else {
+            panic!("missing subscription page")
+        };
+        assert_eq!((first, second, third), (&bravo, &charlie, &alpha));
+        assert_eq!(result.vaults, [alpha, bravo, charlie]);
+        assert_eq!(left.subscription_label.as_deref(), Some("Engineering"));
+        assert_eq!(left.subscription_label, right.subscription_label);
+        assert_eq!(left.subscription_id.as_deref(), Some("good"));
+        assert_eq!(right.subscription_id.as_deref(), Some("another"));
+        assert_eq!(left.resource_group.as_deref(), Some("rg-A"));
+        assert!(right.resource_group.is_none());
+        assert_eq!(left.location.as_deref(), Some("westus"));
+        assert_eq!(left.tags.as_ref().unwrap()["Team"], "Billing");
+        assert!(right.tags.as_ref().unwrap().is_empty());
+        assert!(more.tags.is_none());
+        assert_eq!(more.subscription_id, left.subscription_id);
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
         assert_eq!(result.failed_subscriptions, 0);
+    }
+
+    #[tokio::test]
+    async fn only_successfully_listed_empty_subscriptions_report_zero_vaults() {
+        let server = MockServer::start().await;
+        page(
+            "/subscriptions",
+            json!({"value":[
+                {"subscriptionId":"good","displayName":"Engineering"},
+                {"subscriptionId":"other","displayName":"bad\nlabel"},
+                {"subscriptionId":"denied"},
+                {"subscriptionId":"bad/id"}
+            ]}),
+        )
+        .mount(&server)
+        .await;
+        for route in [
+            GOOD,
+            "/subscriptions/other/providers/Microsoft.KeyVault/vaults",
+        ] {
+            page(route, json!({"value":[]})).mount(&server).await;
+        }
+        page(
+            DENIED,
+            json!({"value":[], "nextLink":format!("{}/restricted",server.uri())}),
+        )
+        .mount(&server)
+        .await;
+        Mock::given(path("/restricted"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let mut empty = Vec::new();
+        let mut counts = Vec::new();
+        let result = arm(&server)
+            .discover(
+                2,
+                |batch| counts.push(batch.len()),
+                |id, label| empty.push((id, label)),
+            )
+            .await
+            .unwrap();
+        empty.sort_unstable();
+        assert_eq!(
+            empty,
+            [
+                ("good".into(), Some("Engineering".into())),
+                ("other".into(), None)
+            ]
+        );
+        assert_eq!(counts, [0, 0]);
+        assert!(result.vaults.is_empty());
+        assert_eq!(result.failed_subscriptions, 2);
     }
 
     #[tokio::test]
@@ -545,7 +688,10 @@ mod tests {
         )
         .mount_as_scoped(&server)
         .await;
-        let result = arm.discover(2, |_, _| {}).await.unwrap();
+        let result = arm
+            .discover(2, |_| {}, |_, _| panic!("unexpected empty subscription"))
+            .await
+            .unwrap();
         assert_eq!(
             result.vaults,
             [("good".into(), "https://good.vault.azure.net/".into())]
@@ -559,7 +705,9 @@ mod tests {
         )
         .mount_as_scoped(&server)
         .await;
-        let result = arm.discover(2, |_, _| {}).await;
+        let result = arm
+            .discover(2, |_| {}, |_, _| panic!("unexpected empty subscription"))
+            .await;
         assert!(
             matches!(result,Err(error) if error.contains("HTTP 403") && error.contains("Reader") && !error.contains("private-diagnostic"))
         );
@@ -568,7 +716,10 @@ mod tests {
         page("/subscriptions", json!({"value":[]}))
             .mount(&server)
             .await;
-        let result = arm.discover(2, |_, _| {}).await.unwrap();
+        let result = arm
+            .discover(2, |_| {}, |_, _| panic!("unexpected empty subscription"))
+            .await
+            .unwrap();
         assert!(result.vaults.is_empty());
         assert_eq!(result.failed_subscriptions, 0);
     }
@@ -600,9 +751,13 @@ mod tests {
         let arm = arm(&server);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            arm.discover(1, |batch, label| {
-                tx.send((batch, label)).unwrap();
-            })
+            arm.discover(
+                1,
+                |batch| {
+                    tx.send(batch).unwrap();
+                },
+                |_, _| {},
+            )
             .await
         });
         timeout(Duration::from_secs(3), pending.recv())
@@ -611,13 +766,16 @@ mod tests {
             .unwrap();
         task.abort();
         assert!(matches!(task.await,Err(error) if error.is_cancelled()));
+        let batch = rx.try_recv().unwrap();
+        let [(vault, facts)] = &batch[..] else {
+            panic!("missing first batch")
+        };
         assert_eq!(
-            rx.try_recv().unwrap(),
-            (
-                vec![("good".into(), "https://good.vault.azure.net/".into())],
-                "good".into()
-            )
+            vault,
+            &("good".into(), "https://good.vault.azure.net/".into())
         );
+        assert_eq!(facts.subscription_id.as_deref(), Some("good"));
+        assert!(facts.subscription_label.is_none());
         assert!(rx.try_recv().is_err());
         let requests = server.received_requests().await.unwrap();
         assert!(!requests.iter().any(|r| r.url.path().contains("/queued/")));
@@ -632,14 +790,14 @@ mod tests {
             .mount_as_scoped(&server)
             .await;
         assert!(
-            matches!(arm(&server).discover(1,|_,_|{}).await,Err(e) if !e.contains("private-token"))
+            matches!(arm(&server).discover(1,|_|{}, |_, _| {}).await,Err(e) if !e.contains("private-token"))
         );
         drop(link);
         Mock::given(path("/subscriptions"))
             .respond_with(ResponseTemplate::new(302).insert_header("Location", target.as_str()))
             .mount(&server)
             .await;
-        assert!(arm(&server).discover(1, |_, _| {}).await.is_err());
+        assert!(arm(&server).discover(1, |_| {}, |_, _| {}).await.is_err());
         assert!(other.received_requests().await.unwrap().is_empty());
     }
 
@@ -672,7 +830,7 @@ mod tests {
             let resource: VaultResource =
                 serde_json::from_value(json!({"name":"good","properties":{"vaultUri":uri}}))
                     .unwrap();
-            assert!(resource.into_vault(false).is_err());
+            assert!(resource.into_vault(None).is_err());
         }
     }
 
@@ -698,14 +856,54 @@ mod tests {
     #[test]
     fn cli_resource_list_can_omit_properties_but_not_override_the_endpoint() {
         let resources = br#"[{"name":"demo","type":"Microsoft.KeyVault/vaults"}]"#;
+        let batch = cli_vaults(resources).unwrap();
+        let [(vault, fallback)] = &batch[..] else {
+            panic!("missing CLI vault")
+        };
         assert_eq!(
-            cli_vaults(resources).unwrap(),
-            [("demo".into(), "https://demo.vault.azure.net/".into())]
+            vault,
+            &("demo".into(), "https://demo.vault.azure.net/".into())
         );
+        assert!(fallback.subscription_id.is_none());
+        assert!(fallback.subscription_label.is_none());
         assert!(
             cli_vaults(br#"[{"name":"demo","properties":{"vaultUri":"https://example.org/"}}]"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cli_facts_only_trust_resource_ids_for_the_returned_vault() {
+        let facts = |id: &str| {
+            let resource = json!([{
+                "id":id, "name":"demo", "type":"Microsoft.KeyVault/vaults",
+                "location":"eastus", "tags":{"env":"dev"}
+            }]);
+            cli_vaults(resource.to_string().as_bytes())
+                .unwrap()
+                .pop()
+                .unwrap()
+                .1
+        };
+        let good = facts(
+            "/Subscriptions/id-1/resourcegroups/RG-prod/providers/microsoft.keyvault/vaults/DEMO",
+        );
+        assert_eq!(good.subscription_id.as_deref(), Some("id-1"));
+        assert!(good.subscription_label.is_none());
+        assert_eq!(good.resource_group.as_deref(), Some("RG-prod"));
+        assert_eq!(good.location.as_deref(), Some("eastus"));
+        assert_eq!(good.tags.unwrap()["env"], "dev");
+        for invalid in [
+            "/subscriptions/id-1/resourceGroups/group/providers/Microsoft.KeyVault/vaults/other",
+            "/subscriptions/id-1/resourceGroups/group/providers/Microsoft.KeyVault/vaults/demo/extra",
+            "/subscriptions/id-1/resourceGroups/group/providers/Other/vaults/demo",
+            "/subscriptions/id-1/resourceGroups/../providers/Microsoft.KeyVault/vaults/demo",
+            "/subscriptions/id?1/resourceGroups/group/providers/Microsoft.KeyVault/vaults/demo",
+            "/subscriptions/id-1",
+        ] {
+            let unknown = facts(invalid);
+            assert!(unknown.subscription_id.is_none() && unknown.resource_group.is_none());
+        }
     }
 
     #[test]
