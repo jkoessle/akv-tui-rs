@@ -17,9 +17,23 @@ cargo test --locked
 sh .github/test-install.sh
 ```
 
-Tests use synthetic data, loopback HTTP fixtures and a terminal test backend. They do not require Azure credentials or access to a real vault. The installer tests use local release fixtures. Use `cargo audit` to check the locked dependency graph against RustSec.
+Tests use synthetic data, loopback HTTP fixtures, an in-memory clipboard and a terminal test backend. Keep automated checks independent of Azure credentials, live vaults and the system clipboard. The installer tests use local release fixtures. Use `cargo audit` to check the locked dependency graph against RustSec.
 
-For interactive testing, use a development tenant, `az login` and `cargo run --locked -- --read-only`. `cargo run --locked -- doctor` checks authentication, discovery and clipboard initialization. `--debug` enables TUI diagnostics in `azure_tui.log` in the working directory. Do not log raw Azure responses or secret values.
+## Offline navigation checks
+
+Run these from the project root. The interactive demo needs a real terminal and is not a production command.
+
+```sh
+cargo test --locked --bin akv -- navigation_checks::offline_privacy
+cargo test --locked --bin akv navigation_checks::interactive_demo -- --ignored --exact --nocapture
+cargo test --release --locked --bin akv navigation_checks::local_latency -- --ignored --exact --nocapture
+```
+
+- The privacy check isolates configuration, data and logs in a child process. It checks that existing preferences stay untouched and synthetic identifiers and values stay out of diagnostics.
+- In the demo, type `:v billing prod`, press `Enter` to focus results and `Enter` again to open a vault. Try `:s redis`, `:gs redis`, `Ctrl+G`, `Esc`, filtering with `/`, command completion with `Tab` and resizing. Quit with `q` while browsing.
+- The latency check measures local input through completed drawing at 130×33 with 1,000 vaults and 50,000 synthetic secrets. Report the machine, sample count, first-frame time and p95 timings separately from Azure latency.
+
+For optional live checks, use a development tenant, `az login` and `cargo run --locked -- --read-only`. Read-only mode still allows copying. `cargo run --locked -- doctor` checks authentication, discovery and clipboard initialization. Keep `--debug` diagnostics in `azure_tui.log` free of account and resource identifiers, tags, queries, raw responses and secret values.
 
 ## Demo assets
 
