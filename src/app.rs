@@ -65,6 +65,7 @@ pub struct App {
     pending_write: Option<Request>,
     action: Option<Request>,
     pub action_task: Option<AbortHandle>,
+    pub history_refresh: Option<(u64, AbortHandle)>,
     copy_request: Option<u64>,
 }
 struct ListLoad {
@@ -77,7 +78,7 @@ impl App {
     pub fn new() -> Self {
         Self::default()
     }
-    fn request_id(&mut self) -> u64 {
+    pub(crate) fn request_id(&mut self) -> u64 {
         self.next_request += 1;
         self.next_request
     }
@@ -106,6 +107,7 @@ impl App {
     }
     pub fn reset_session(&mut self) {
         self.cancel_background();
+        self.cancel_history_refresh();
         self.cancel_action();
         self.stop_list();
         let session_id = self.request_id();
@@ -150,6 +152,7 @@ impl App {
             || self.list.is_some()
             || self.scanning()
             || self.action.is_some()
+            || self.history_refresh.is_some()
             || self.writing()
     }
     fn stop_list(&mut self) {
@@ -172,6 +175,7 @@ impl App {
     }
     // Called after committing a navigation step, never while previewing its results.
     fn activate_view(&mut self) {
+        self.cancel_history_refresh();
         let vault = self.open_vault().cloned();
         if self.current_vault != vault {
             self.stop_list();
@@ -323,6 +327,26 @@ impl App {
     pub fn open_modal(&mut self, modal: Modal) {
         self.cancel_action();
         self.modal = Some(modal);
+    }
+    fn cancel_history_refresh(&mut self) {
+        if let Some((_, task)) = self.history_refresh.take() {
+            task.abort()
+        }
+    }
+    fn finish_history(&mut self, r: &Request) -> bool {
+        if self
+            .history_refresh
+            .as_ref()
+            .is_some_and(|(id, _)| *id == r.id)
+        {
+            self.history_refresh = None;
+            true
+        } else if self.owns_action(r) {
+            self.cancel_action();
+            true
+        } else {
+            false
+        }
     }
     pub fn cancel_action(&mut self) -> bool {
         if let Some(task) = self.action_task.take() {

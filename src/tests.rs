@@ -292,6 +292,73 @@ async fn cross_vault_versions_bind_the_row_and_restore_the_previous_scope() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn post_restore_refresh_survives_movement_and_filtering() {
+    use crate::history::Version;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let service = Service { tx };
+    let mut app = App::new();
+    let server = MockServer::start().await;
+    let vault = ("alpha".into(), server.uri());
+    Mock::given(method("GET"))
+        .and(path("/secrets/key/versions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"value":[
+                {"id":"https://fixture.vault.azure.net/secrets/key/v3","attributes":{"created":3}},
+                {"id":"https://fixture.vault.azure.net/secrets/key/v1","attributes":{"created":1}}
+            ]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/secrets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"value":[{"id":"https://fixture.vault.azure.net/secrets/key"}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let history = app.begin_action(vault.clone());
+    let versions = ["v2", "v1"].map(|v| Version {
+        id: v.into(),
+        enabled: true,
+        created: String::new(),
+        expires: String::new(),
+    });
+    app.apply_event(
+        AppEvent::Versions(history, "key".into(), Ok(versions.into())),
+        |_| unreachable!(),
+    );
+    let write = app.begin_write(vault);
+    apply_service_event(
+        &mut app,
+        &service,
+        AppEvent::Written(write, "key".into(), Ok(())),
+        |_| unreachable!(),
+    );
+    press(&mut app, &service, KeyCode::Down);
+    press(&mut app, &service, KeyCode::Char('/'));
+    while app.loading() {
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        apply_service_event(&mut app, &service, event, |_| unreachable!());
+    }
+    assert_eq!(app.input_mode(), InputMode::Filter);
+    assert_eq!(app.versions[0].id, "v3");
+    press(&mut app, &service, KeyCode::Esc);
+    assert_eq!(
+        app.selected_target().unwrap().version.as_deref(),
+        Some("v1")
+    );
+    press(&mut app, &service, KeyCode::Char('r'));
+    assert!(
+        matches!(app.modal,Some(Modal::Confirm{write:app::Write::Restore{ref expected,..},..}) if expected=="v3")
+    );
+}
+
 #[test]
 fn explicit_back_preserves_queued_index_and_shortcuts_cancel_deferred_open() {
     let (tx, _) = mpsc::unbounded_channel();

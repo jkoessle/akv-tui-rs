@@ -151,6 +151,10 @@ fn drill_down(app: &mut App, service: &Service) {
 }
 
 fn refresh_or_restore(app: &mut App, service: &Service) {
+    if app.history_refresh.is_some() {
+        app.message = Some("Wait for the metadata refresh before writing".into());
+        return;
+    }
     let Some(vault) = app.open_vault().cloned() else {
         return;
     };
