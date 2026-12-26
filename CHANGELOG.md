@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0](https://github.com/jkoessle/akv-tui-rs/compare/v1.0.0...v1.1.0) - 2026-12-26
+
+### Added
+
+- guided navigation ([#35](https://github.com/jkoessle/akv-tui-rs/pull/35))
+
+### Other
+
+- *(deps)* bump actions/checkout from 6 to 7 ([#27](https://github.com/jkoessle/akv-tui-rs/pull/27))
+
 ## [1.0.0](https://github.com/jkoessle/akv-tui-rs/compare/v0.1.1...v1.0.0) - 2026-12-25
 
 ### Added
