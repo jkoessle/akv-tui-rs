@@ -115,6 +115,8 @@ akv --help
 
 ## Privacy and clipboard
 
+See the [Privacy Policy](docs/PRIVACY.md) for what `akv` stores locally and sends to Azure.
+
 `akv` keeps discovered metadata, queries, command recall, favorites and recents in memory only. Rediscovery and exit discard them. It never caches secret values. Azure CLI credentials, shell history, redirected output, terminal recordings and copies held by the SDK or OS are outside `akv`'s control. Treat names, tags and queries as sensitive.
 
 **Clipboard limits:** After 30 seconds by default, on manual clear or on normal exit, `akv` attempts to clear the text only if it still matches the last copy. This is best effort: an identical replacement is indistinguishable, another app can write between check and clear, and clipboard managers may retain history. Disable clipboard history or sync if your environment requires it.
