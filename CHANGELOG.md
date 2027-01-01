@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2](https://github.com/jkoessle/akv-tui-rs/compare/v1.1.1...v1.1.2) - 2027-01-01
+
+### Other
+
+- add privacy information for winget ([#43](https://github.com/jkoessle/akv-tui-rs/pull/43))
+- *(deps)* bump async-trait from 0.1.94 to 0.1.95 ([#40](https://github.com/jkoessle/akv-tui-rs/pull/40))
+- *(deps)* bump tokio from 1.55.0 to 1.55.1 ([#41](https://github.com/jkoessle/akv-tui-rs/pull/41))
+
 ## [1.1.1](https://github.com/jkoessle/akv-tui-rs/compare/v1.1.0...v1.1.1) - 2026-12-26
 
 ### Fixed
